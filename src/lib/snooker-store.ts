@@ -7,6 +7,7 @@ import {
   updateStoreWithEvent,
   validatePot,
   addEndGameStatsToState,
+  minimumFoulPoints,
 } from './state-utils';
 import { writeRemoteState } from './api';
 import { goto, pushState } from '$app/navigation';
@@ -28,7 +29,10 @@ export interface SnookerStore extends Writable<Store> {
   chooseRespotTurn: (goesFirst: boolean) => void;
   resetGame: () => Promise<void>;
   flush: () => Promise<void>;
-  dispose: () => void;
+  isDirty: () => boolean;
+  isSaveInFlight: () => boolean;
+  /** Returns false rather than dropping unacknowledged state unless discard is explicit. */
+  dispose: (discard?: boolean) => boolean;
   getState: () => Store;
   undoLastEvent: () => void;
 }
@@ -154,6 +158,7 @@ export const createSnookerStore = (
     handlePot: (color: ColorName, points: number) => {
       const logCtx = { ...modLogCtx, fn: 'handlePot', params: { color, points } };
       update((store) => {
+        if (store.currentState.isOver || store.currentState.isRespot) return store;
         if (!validatePot(store.currentState, color)) {
           console.debug({ ...logCtx, state: store }, 'invalid pot, state unchanged');
           return store;
@@ -168,35 +173,57 @@ export const createSnookerStore = (
     },
 
     handleMiss: () => {
-      update((store) =>
-        appendEvent(store, { type: 'MISS', player: store.currentState.currentPlayer }),
-      );
+      update((store) => {
+        if (store.currentState.isOver || store.currentState.isRespot) return store;
+        return appendEvent(store, { type: 'MISS', player: store.currentState.currentPlayer });
+      });
     },
 
     handleFoul: (points: FoulPoints, lostBall: boolean, retakeShot: boolean) => {
-      update((store) =>
-        appendEvent(store, {
+      update((store) => {
+        if (
+          store.currentState.isOver ||
+          store.currentState.isRespot ||
+          (lostBall && store.currentState.redsRemaining === 0) ||
+          points < minimumFoulPoints(store.currentState)
+        ) {
+          return store;
+        }
+        return appendEvent(store, {
           type: 'FOUL',
           player: store.currentState.currentPlayer,
           points,
           lostBall,
           retakeShot,
-        }),
-      );
+        });
+      });
     },
 
     tossForRespot: () => {
-      update((store) =>
-        appendEvent(store, {
+      update((store) => {
+        if (
+          store.currentState.isOver ||
+          !store.currentState.isRespot ||
+          store.currentState.respotChoice !== undefined
+        ) {
+          return store;
+        }
+        return appendEvent(store, {
           type: 'RESPOT_TOSS_WINNER',
           player: (Math.random() < 0.5 ? 0 : 1) as Player,
-        }),
-      );
+        });
+      });
     },
 
     chooseRespotTurn: (goFirst: boolean) => {
       update((store) => {
-        if (store.currentState.respotChoice === undefined) return store;
+        if (
+          store.currentState.isOver ||
+          !store.currentState.isRespot ||
+          store.currentState.respotChoice === undefined
+        ) {
+          return store;
+        }
         return appendEvent(store, {
           type: 'RESPOT_CHOICE',
           player: store.currentState.respotChoice,
@@ -251,11 +278,18 @@ export const createSnookerStore = (
       });
     },
 
-    dispose: () => {
+    isDirty: () => canPersist && savedVersion < changeVersion,
+
+    isSaveInFlight: () => savePromise !== null,
+
+    dispose: (discard = false) => {
+      if (disposed) return true;
+      if (!discard && (actions.isDirty() || actions.isSaveInFlight())) return false;
       disposed = true;
       if (saveTimeout) clearTimeout(saveTimeout);
       saveTimeout = undefined;
       unsubscribe();
+      return true;
     },
 
     getState: (): Store => currentStore,

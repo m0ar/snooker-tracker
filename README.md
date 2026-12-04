@@ -92,7 +92,10 @@ primary semantics, while authoritative reads and failed-CAS classification reque
 `first-primary` session when the runtime supports D1 sessions. This deliberately avoids replica
 lag turning a newly created game into a legacy game or misclassifying an optimistic-concurrency
 conflict. The client flushes and acknowledges the latest revision before it creates/navigates to a
-new frame for the same server-authorized pair.
+new frame for the same server-authorized pair. While a tracked game has unacknowledged changes,
+internal navigation and logout are deferred until that revision is saved; failures leave the user on
+the game and signed in. Browser unloads and external navigation use the standard unsaved-page
+confirmation because they cannot reliably await an asynchronous write.
 
 KV remains only the compatibility store for anonymous links. On every request D1 is checked first;
 a KV value is interpreted as legacy by taking only its event log and the requested KV key. Any

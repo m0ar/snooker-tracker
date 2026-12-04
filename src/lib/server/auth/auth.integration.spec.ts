@@ -14,7 +14,8 @@ import { GET as getGame } from '../../../routes/api/game/[id]/+server';
 import { POST as createTrackedGame } from '../../../routes/api/game/+server';
 import { GET as searchUsers } from '../../../routes/api/users/search/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
-import { _clearLocalGameStore, putStoredGame } from '../game/storage';
+import { _clearLocalGameStore, _putRawLocalGame, putStoredGame } from '../game/storage';
+import { getTrackedGame } from '../game/data';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
@@ -210,6 +211,37 @@ let miniflare: Miniflare;
 let database: MiniflareD1;
 let passwordRecord: PasswordRecord;
 
+type NewGameEvent = import('$lib/types').GameEvent extends infer Event
+  ? Event extends import('$lib/types').GameEvent
+    ? Omit<Event, 'timestamp' | 'sequenceNumber'>
+    : never
+  : never;
+
+function eventsAtFinalBlack(foulCount: number): import('$lib/types').GameEvent[] {
+  const events: import('$lib/types').GameEvent[] = [];
+  const append = (event: NewGameEvent) =>
+    events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as never);
+  for (let index = 0; index < foulCount; index += 1)
+    append({ type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: true });
+  for (let index = 0; index < 15; index += 1) {
+    append({ type: 'POT', player: 0, color: 'red', points: 1 });
+    append({ type: 'POT', player: 0, color: 'black', points: 7 });
+  }
+  for (const [color, points] of [
+    ['yellow', 2],
+    ['green', 3],
+    ['brown', 4],
+    ['blue', 5],
+    ['pink', 6],
+  ] as const)
+    append({ type: 'POT', player: 0, color, points });
+  return events;
+}
+
+function appendGameEvent(events: import('$lib/types').GameEvent[], event: NewGameEvent): void {
+  events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as never);
+}
+
 function authRequest(
   path: string,
   body: string,
@@ -285,6 +317,53 @@ async function addUser(username = 'PlayerOne', id = 'user-1'): Promise<void> {
       1,
     )
     .run();
+}
+
+async function createGameForTests(): Promise<{
+  gameId: string;
+  game: {
+    gameId: string;
+    creatorId: string;
+    participants: [{ userId: string; username: string }, { userId: string; username: string }];
+    events: import('$lib/types').GameEvent[];
+    revision: number;
+  };
+}> {
+  await addUser('Creator', 'creator-id');
+  await addUser('Opponent', 'opponent-id');
+  const created = (await createTrackedGame({
+    request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+    locals: { user: { id: 'creator-id', username: 'Creator' } },
+    platform: { env: { HISTORY_DB: database.asDatabase() } },
+  } as unknown as RequestEvent)) as Response;
+  expect(created.status).toBe(201);
+  const { gameId } = (await created.json()) as { gameId: string };
+  return {
+    gameId,
+    game: {
+      gameId,
+      creatorId: 'creator-id',
+      participants: [
+        { userId: 'creator-id', username: 'Creator' },
+        { userId: 'opponent-id', username: 'Opponent' },
+      ],
+      events: [],
+      revision: 0,
+    },
+  };
+}
+
+function saveEventFor(gameId: string, body: unknown): RequestEvent {
+  return {
+    request: new Request(`${origin}/api/game/${gameId}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify(body),
+    }),
+    params: { id: gameId },
+    locals: { user: { id: 'creator-id', username: 'Creator' } },
+    platform: { env: { HISTORY_DB: database.asDatabase() } },
+  } as unknown as RequestEvent;
 }
 
 async function rateRow(
@@ -1036,6 +1115,189 @@ describe('safe user discovery and tracked games', () => {
       ],
       revision: 0,
     });
+  });
+
+  it('treats malformed and literal-null KV values as occupied tracked-ID collisions', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    _putRawLocalGame('occupied-malformed', '{not-json');
+    _putRawLocalGame('occupied-null', 'null');
+    vi.spyOn(crypto, 'randomUUID')
+      .mockReturnValueOnce(
+        'occupied-malformed' as `${string}-${string}-${string}-${string}-${string}`,
+      )
+      .mockReturnValueOnce('occupied-null' as `${string}-${string}-${string}-${string}-${string}`)
+      .mockReturnValueOnce('available-id' as `${string}-${string}-${string}-${string}-${string}`);
+
+    const response = (await createTrackedGame({
+      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ gameId: 'available-id' });
+  });
+
+  it('uses an explicit first-primary D1 session when the runtime provides it', async () => {
+    const first = vi.fn(async () => null);
+    const sessionDatabase = {
+      prepare: vi.fn(() => ({ bind: vi.fn(() => ({ first })) })),
+    } as unknown as D1Database;
+    const withSession = vi.fn(() => sessionDatabase);
+    const source = { withSession } as unknown as D1Database;
+
+    expect(await getTrackedGame(source, 'missing')).toBeNull();
+    expect(withSession).toHaveBeenCalledWith('first-primary');
+    expect(sessionDatabase.prepare).toHaveBeenCalledOnce();
+  });
+
+  it('enforces final-black foul value, persists a foul-created tie, and retains active status', async () => {
+    const { gameId, game } = await createGameForTests();
+    const tooSmall = eventsAtFinalBlack(19);
+    appendGameEvent(tooSmall, {
+      type: 'FOUL',
+      player: 0,
+      points: 4,
+      lostBall: false,
+      retakeShot: false,
+    });
+    expect(
+      ((await saveGame(saveEventFor(gameId, { ...game, events: tooSmall }))) as Response).status,
+    ).toBe(400);
+
+    const tied = eventsAtFinalBlack(19);
+    appendGameEvent(tied, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: false,
+    });
+    const saved = (await saveGame(saveEventFor(gameId, { ...game, events: tied }))) as Response;
+    expect(saved.status).toBe(200);
+    const row = await database
+      .prepare('SELECT state_json, status, revision FROM tracked_games WHERE game_id = ?')
+      .bind(gameId)
+      .first<{ state_json: string; status: string; revision: number }>();
+    expect(row).toMatchObject({ status: 'active', revision: 1 });
+    expect(JSON.parse(row!.state_json)).toMatchObject({
+      scores: [140, 140],
+      colorsRemaining: 1,
+      isRespot: true,
+      isOver: false,
+    });
+    expect(JSON.parse(row!.state_json)).not.toHaveProperty('winner');
+  });
+
+  it('persists terminal final-black and respotted-black fouls and rejects following events', async () => {
+    const { gameId, game } = await createGameForTests();
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: true,
+    });
+    const saved = (await saveGame(saveEventFor(gameId, { ...game, events: terminal }))) as Response;
+    expect(saved.status).toBe(200);
+    const row = await database
+      .prepare('SELECT state_json, status, revision FROM tracked_games WHERE game_id = ?')
+      .bind(gameId)
+      .first<{ state_json: string; status: string; revision: number }>();
+    expect(row).toMatchObject({ status: 'completed', revision: 1 });
+    expect(JSON.parse(row!.state_json)).toMatchObject({ isOver: true, winner: 1 });
+
+    appendGameEvent(terminal, { type: 'MISS', player: 0 });
+    expect(
+      (
+        (await saveGame(
+          saveEventFor(gameId, { ...game, events: terminal, revision: 1 }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+
+    await database.exec('DELETE FROM tracked_games; DELETE FROM users;');
+    const respot = await createGameForTests();
+    const respotEvents = eventsAtFinalBlack(21);
+    appendGameEvent(respotEvents, { type: 'POT', player: 0, color: 'black', points: 7 });
+    appendGameEvent(respotEvents, { type: 'RESPOT_TOSS_WINNER', player: 0 });
+    appendGameEvent(respotEvents, { type: 'RESPOT_CHOICE', player: 0, goFirst: true });
+    appendGameEvent(respotEvents, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: false,
+    });
+    const respotSaved = (await saveGame(
+      saveEventFor(respot.gameId, { ...respot.game, events: respotEvents }),
+    )) as Response;
+    expect(respotSaved.status).toBe(200);
+    const respotRow = await database
+      .prepare('SELECT state_json, status FROM tracked_games WHERE game_id = ?')
+      .bind(respot.gameId)
+      .first<{ state_json: string; status: string }>();
+    expect(respotRow?.status).toBe('completed');
+    expect(JSON.parse(respotRow!.state_json)).toMatchObject({
+      scores: [147, 154],
+      isOver: true,
+      winner: 1,
+      isRespot: false,
+    });
+    appendGameEvent(respotEvents, { type: 'MISS', player: 1 });
+    expect(
+      (
+        (await saveGame(
+          saveEventFor(respot.gameId, { ...respot.game, events: respotEvents, revision: 1 }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+  });
+
+  it('allows exactly one concurrent real-D1 compare-and-swap winner', async () => {
+    const { gameId, game } = await createGameForTests();
+    const candidates = [
+      [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
+      [
+        {
+          type: 'FOUL',
+          player: 0,
+          points: 4,
+          lostBall: false,
+          retakeShot: false,
+          timestamp: 1,
+          sequenceNumber: 0,
+        },
+      ],
+    ];
+    const responses = await Promise.all(
+      candidates.map(
+        async (events) => (await saveGame(saveEventFor(gameId, { ...game, events }))) as Response,
+      ),
+    );
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+    const winner = responses.findIndex(({ status }) => status === 200);
+    const row = await database
+      .prepare('SELECT events_json, status, revision FROM tracked_games WHERE game_id = ?')
+      .bind(gameId)
+      .first<{ events_json: string; status: string; revision: number }>();
+    expect(row).toMatchObject({ revision: 1, status: 'active' });
+    expect(JSON.parse(row!.events_json)).toEqual(candidates[winner]);
+  });
+
+  it('fails closed when persisted tracked status disagrees with replayed state', async () => {
+    const { gameId } = await createGameForTests();
+    await database
+      .prepare("UPDATE tracked_games SET status = 'completed' WHERE game_id = ?")
+      .bind(gameId)
+      .run();
+    const loaded = (await getGame({
+      params: { id: gameId },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(loaded.status).toBe(503);
   });
 
   it('allows only the creator to score and keeps tracked identity immutable', async () => {

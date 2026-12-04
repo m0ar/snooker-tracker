@@ -12,6 +12,7 @@ interface TrackedGameRow {
   events_json: string;
   state_json: string;
   revision: number;
+  status: string;
 }
 
 function primary(database: D1Database): D1Database {
@@ -33,7 +34,12 @@ function rowToGame(row: TrackedGameRow): PersistedGame {
   const events = JSON.parse(row.events_json) as unknown;
   if (!Array.isArray(events)) throw new Error('Invalid authoritative game events');
   const replayed = replayGameEvents(events as GameEvent[]);
-  if (!replayed.ok || stateJson(replayed.state) !== row.state_json) {
+  const expectedStatus = replayed.ok && replayed.state.isOver ? 'completed' : 'active';
+  if (
+    !replayed.ok ||
+    stateJson(replayed.state) !== row.state_json ||
+    row.status !== expectedStatus
+  ) {
     throw new Error('Authoritative game state failed provenance validation');
   }
   return {
@@ -55,7 +61,7 @@ export async function getTrackedGame(
   const row = await primary(database)
     .prepare(
       `SELECT game_id, creator_id, player_one_id, player_one_username,
-              player_two_id, player_two_username, events_json, state_json, revision
+              player_two_id, player_two_username, events_json, state_json, revision, status
        FROM tracked_games WHERE game_id = ?`,
     )
     .bind(gameId)

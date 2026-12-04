@@ -3,7 +3,36 @@ import { describe, expect, it, vi } from 'vitest';
 import GamePage from '../routes/game/[id]/+page.svelte';
 import { createInitialState, createSnookerStore } from './snooker-store';
 import { formatEvent } from './state-utils';
-import { playerNamesForGame, type PersistedGame } from './types';
+import { playerNamesForGame, type GameEvent, type PersistedGame } from './types';
+
+type NewEvent = GameEvent extends infer Event
+  ? Event extends GameEvent
+    ? Omit<Event, 'timestamp' | 'sequenceNumber'>
+    : never
+  : never;
+
+function tiedFrame(): GameEvent[] {
+  const events: GameEvent[] = [];
+  const append = (event: NewEvent) =>
+    events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as GameEvent);
+  for (let index = 0; index < 21; index += 1)
+    append({ type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: true });
+  for (let index = 0; index < 15; index += 1) {
+    append({ type: 'POT', player: 0, color: 'red', points: 1 });
+    append({ type: 'POT', player: 0, color: 'black', points: 7 });
+  }
+  for (const [color, points] of [
+    ['yellow', 2],
+    ['green', 3],
+    ['brown', 4],
+    ['blue', 5],
+    ['pink', 6],
+    ['black', 7],
+  ] as const) {
+    append({ type: 'POT', player: 0, color, points });
+  }
+  return events;
+}
 
 const trackedGame: PersistedGame = {
   gameId: 'first-frame',
@@ -75,34 +104,44 @@ describe('named tracked game client behavior', () => {
   });
 
   it('renders the respot choice after a toss and continues play after the choice', () => {
+    const tied = tiedFrame();
     const toss = {
       type: 'RESPOT_TOSS_WINNER',
       player: 1,
-      timestamp: 1,
-      sequenceNumber: 0,
+      timestamp: tied.length,
+      sequenceNumber: tied.length,
     } as const;
     const choice = {
       type: 'RESPOT_CHOICE',
       player: 1,
       goFirst: true,
-      timestamp: 2,
-      sequenceNumber: 1,
+      timestamp: tied.length + 1,
+      sequenceNumber: tied.length + 1,
     } as const;
+    const beforeToss = render(GamePage, {
+      props: {
+        data: { initialState: { ...trackedGame, events: tied }, user: null },
+      },
+    }).body;
     const afterToss = render(GamePage, {
       props: {
-        data: { initialState: { ...trackedGame, events: [toss] }, user: null },
+        data: { initialState: { ...trackedGame, events: [...tied, toss] }, user: null },
       },
     }).body;
     const afterChoice = render(GamePage, {
       props: {
-        data: { initialState: { ...trackedGame, events: [toss, choice] }, user: null },
+        data: { initialState: { ...trackedGame, events: [...tied, toss, choice] }, user: null },
       },
     }).body;
 
+    expect(beforeToss).toContain('Toss coin for re-spot');
+    expect(beforeToss).not.toContain('>Miss</button>');
     expect(afterToss).toContain('Bob to choose who goes first');
     expect(afterToss).toContain('Go First');
+    expect(afterToss).not.toContain('>Miss</button>');
     expect(afterChoice).not.toContain('to choose who goes first');
-    expect(afterChoice).toContain('Red');
+    expect(afterChoice).toContain('black (7)');
+    expect(afterChoice).toContain('>Miss</button>');
   });
 
   it('renders the newly loaded route ID and empty log rather than the prior route state', () => {

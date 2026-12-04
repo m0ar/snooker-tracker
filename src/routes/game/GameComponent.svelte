@@ -3,6 +3,7 @@
   import { GameSaveError } from '$lib/api';
   import { colors, playerNamesForGame } from '$lib/types';
   import { getColors } from '$lib/state-utils';
+  import { activeGameSave } from '$lib/active-game-save';
   import FoulDialogue from '../FoulDialogue.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { replaceState } from '$app/navigation';
@@ -21,6 +22,7 @@
   let showFoulDialog = $state(false);
   let startingNext = $state(false);
   let nextGameError = $state('');
+  let unregisterSave: (() => void) | undefined;
 
   async function startNextGame() {
     startingNext = true;
@@ -39,12 +41,28 @@
   }
 
   onMount(() => {
+    if (canScore && data.initialState?.creatorId) {
+      unregisterSave = activeGameSave.register(store);
+    }
     if (!data.initialState) {
       replaceState(`/game/${$store.gameId}`, $page.state);
     }
   });
 
-  onDestroy(() => store.dispose());
+  onDestroy(() => {
+    if (store.dispose()) {
+      unregisterSave?.();
+      return;
+    }
+    // Destruction must not be the point where dirty state disappears. Keep the save registration
+    // alive until the latest revision is acknowledged; a failure remains visible to app guards.
+    void store
+      .flush()
+      .then(() => {
+        if (store.dispose()) unregisterSave?.();
+      })
+      .catch(() => undefined);
+  });
 </script>
 
 <div class="mx-auto w-full max-w-md rounded-lg bg-white p-6 shadow-lg">
@@ -124,50 +142,52 @@
       {/if}
     </div>
 
-    <div class="space-y-4">
-      <!-- Ball buttons -->
-      <div class="grid grid-cols-3 gap-2">
-        {#if game.onRed}
-          <button
-            class="rounded p-2 text-white {colors.red.bg}"
-            onclick={() => store.handlePot('red', 1)}
-            disabled={!canScore || game.redsRemaining === 0}
-          >
-            Red
-          </button>
-        {:else}
-          {#each colorsOn as [color, { points, bg }]}
+    {#if !game.isRespot}
+      <div class="space-y-4">
+        <!-- Ball buttons -->
+        <div class="grid grid-cols-3 gap-2">
+          {#if game.onRed}
             <button
-              class="rounded p-2 text-white {bg}"
-              onclick={() => store.handlePot(color, points)}
-              disabled={!canScore}
+              class="rounded p-2 text-white {colors.red.bg}"
+              onclick={() => store.handlePot('red', 1)}
+              disabled={!canScore || game.redsRemaining === 0}
             >
-              {color} ({points})
+              Red
             </button>
-          {/each}
-        {/if}
-      </div>
+          {:else}
+            {#each colorsOn as [color, { points, bg }]}
+              <button
+                class="rounded p-2 text-white {bg}"
+                onclick={() => store.handlePot(color, points)}
+                disabled={!canScore}
+              >
+                {color} ({points})
+              </button>
+            {/each}
+          {/if}
+        </div>
 
-      <!-- Miss/Foul buttons -->
-      <div class="grid grid-cols-2 gap-2">
-        <button
-          class="rounded bg-gray-500 p-3 text-white hover:bg-gray-600"
-          onclick={() => store.handleMiss()}
-          disabled={!canScore}
-        >
-          Miss
-        </button>
-        <button
-          class="rounded bg-red-500 p-3 text-white hover:bg-red-600"
-          onclick={() => {
-            showFoulDialog = true;
-          }}
-          disabled={!canScore}
-        >
-          Foul
-        </button>
+        <!-- Miss/Foul buttons -->
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            class="rounded bg-gray-500 p-3 text-white hover:bg-gray-600"
+            onclick={() => store.handleMiss()}
+            disabled={!canScore}
+          >
+            Miss
+          </button>
+          <button
+            class="rounded bg-red-500 p-3 text-white hover:bg-red-600"
+            onclick={() => {
+              showFoulDialog = true;
+            }}
+            disabled={!canScore}
+          >
+            Foul
+          </button>
+        </div>
       </div>
-    </div>
+    {/if}
 
     <EventList
       events={$store.events}
@@ -179,7 +199,7 @@
   <CopyableGameId gameId={$store.gameId} />
 </div>
 
-{#if showFoulDialog}
+{#if showFoulDialog && !game.isRespot && !game.isOver}
   <FoulDialogue
     {store}
     onClose={() => {

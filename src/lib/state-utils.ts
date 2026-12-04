@@ -24,6 +24,35 @@ export const createInitialState = (): GameState => ({
 export const getColors = (): [ColorName, Color][] =>
   Object.entries(colors).slice(1) as [ColorName, Color][];
 
+/** The least penalty the referee can award when the ball on is known from table state. */
+export const minimumFoulPoints = (state: GameState): number => {
+  if (state.redsRemaining > 0 || state.isFreeBall) return 4;
+  const ballOn = getColors().at(-state.colorsRemaining)?.[1].points;
+  return Math.max(4, ballOn ?? 4);
+};
+
+const blackIsOnlyBall = (state: GameState): boolean =>
+  state.redsRemaining === 0 && !state.isFreeBall && state.colorsRemaining === 1;
+
+const finishOrRespotBlack = (state: GameState): Partial<GameState> => {
+  if (state.scores[0] === state.scores[1]) {
+    return {
+      colorsRemaining: 1,
+      isRespot: true,
+      respotChoice: undefined,
+      isOver: false,
+      winner: undefined,
+    };
+  }
+
+  return {
+    isRespot: false,
+    respotChoice: undefined,
+    isOver: true,
+    winner: state.scores[0] > state.scores[1] ? 0 : 1,
+  };
+};
+
 export const updateStateWithEvent = (
   event: GameEvent,
   state: GameState = createInitialState(),
@@ -66,6 +95,9 @@ export const updateStateWithEvent = (
       newState.currentBreak = 0;
       newState.onRed = newState.redsRemaining > 0;
       newState.isFreeBall = false;
+      // Once only black remains, the first score or infringement ends that black. A tie
+      // requires a fresh respotted-black toss; otherwise the resulting leader wins.
+      if (blackIsOnlyBall(state)) Object.assign(newState, finishOrRespotBlack(newState));
       return newState satisfies GameState;
     }
 
@@ -136,8 +168,13 @@ export function replayGameEvents(events: GameEvent[]): ReplayResult {
     if (event.type === 'POT' && !validatePot(state, event.color, false)) {
       return reject('ball cannot legally be potted in this table phase');
     }
-    if (event.type === 'FOUL' && event.lostBall && state.redsRemaining === 0) {
-      return reject('a red cannot be lost when no reds remain');
+    if (event.type === 'FOUL') {
+      if (event.lostBall && state.redsRemaining === 0) {
+        return reject('a red cannot be lost when no reds remain');
+      }
+      if (event.points < minimumFoulPoints(state)) {
+        return reject('foul penalty is below the known ball-on value');
+      }
     }
 
     const wasRespot = state.isRespot;
@@ -173,18 +210,7 @@ export const validatePot = (state: GameState, color: ColorName, logInvalid = tru
 
 const maybeHandleGameEnd = (state: GameState): Partial<GameState> => {
   if (state.colorsRemaining > 0) return {};
-
-  if (state.scores[0] === state.scores[1]) {
-    return {
-      colorsRemaining: 1,
-      isRespot: true,
-    };
-  }
-
-  return {
-    isOver: true,
-    winner: state.scores[0] > state.scores[1] ? 0 : 1,
-  };
+  return finishOrRespotBlack(state);
 };
 
 export const updateStoreWithEvent = <T extends StoreState>(store: T, newEvent: GameEvent): T => {

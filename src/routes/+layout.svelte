@@ -1,34 +1,74 @@
 <script lang="ts">
-  import { goto, invalidateAll } from '$app/navigation';
+  import { beforeNavigate, goto, invalidateAll } from '$app/navigation';
+  import { onMount } from 'svelte';
+  import {
+    activeGameSave,
+    createNavigationSaveGuard,
+    runAfterActiveGameSave,
+  } from '$lib/active-game-save';
   import '../app.css';
 
   let { data, children } = $props();
   let loggingOut = $state(false);
   let logoutError = $state('');
+  let navigationSaveError = $state('');
+
+  const navigationGuard = createNavigationSaveGuard(
+    activeGameSave,
+    async (destination) => void (await goto(destination)),
+    () => {
+      navigationSaveError = 'The game could not be saved. Navigation was cancelled; try again.';
+    },
+  );
+
+  beforeNavigate((navigation) => {
+    navigationGuard.handle({
+      destination: navigation.to?.url.href ?? '/',
+      willUnload: navigation.willUnload,
+      cancel: navigation.cancel,
+    });
+  });
+
+  onMount(() => {
+    const confirmDirtyUnload = (event: BeforeUnloadEvent) => {
+      if (!activeGameSave.hasPendingSave()) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', confirmDirtyUnload);
+    return () => window.removeEventListener('beforeunload', confirmDirtyUnload);
+  });
 
   async function logout() {
     loggingOut = true;
     logoutError = '';
+    navigationSaveError = '';
+    let gameSaved = false;
     try {
-      const response = await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{}',
-      });
-      if (!response.ok) {
-        if (response.status === 503) {
-          await invalidateAll();
-          await goto('/');
-          logoutError =
-            'Signed out on this device, but server-side revocation could not be confirmed. Try again later.';
-          return;
+      await runAfterActiveGameSave(activeGameSave, async () => {
+        gameSaved = true;
+        const response = await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        if (!response.ok) {
+          if (response.status === 503) {
+            await invalidateAll();
+            await goto('/');
+            logoutError =
+              'Signed out on this device, but server-side revocation could not be confirmed. Try again later.';
+            return;
+          }
+          throw new Error('logout failed');
         }
-        throw new Error('logout failed');
-      }
-      await invalidateAll();
-      await goto('/');
+        await invalidateAll();
+        await goto('/');
+      });
     } catch {
-      logoutError = 'Could not fully sign out. Please try again.';
+      logoutError = gameSaved
+        ? 'Could not fully sign out. Please try again.'
+        : 'The game could not be saved, so you are still signed in. Check your connection and try again.';
     } finally {
       loggingOut = false;
     }
@@ -55,9 +95,9 @@
       <a class="text-sm font-medium text-blue-700 hover:underline" href="/#account">Sign in</a>
     {/if}
   </nav>
-  {#if logoutError}
+  {#if logoutError || navigationSaveError}
     <p class="mx-auto max-w-4xl px-4 pb-2 text-right text-sm text-red-700" role="alert">
-      {logoutError}
+      {logoutError || navigationSaveError}
     </p>
   {/if}
 </header>

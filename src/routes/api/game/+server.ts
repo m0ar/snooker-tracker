@@ -1,7 +1,7 @@
 import { findSafeUserById } from '$lib/server/auth/data';
 import { hasExactKeys, isSameOriginRequest, readJsonObject } from '$lib/server/auth/request';
 import { insertTrackedGame, trackedGameExists } from '$lib/server/game/data';
-import { GameStorageUnavailableError, getStoredGame } from '$lib/server/game/storage';
+import { GameStorageUnavailableError, storedGameExists } from '$lib/server/game/storage';
 import { json, type RequestHandler } from '@sveltejs/kit';
 
 const headers = { 'cache-control': 'no-store' };
@@ -41,7 +41,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
       const candidate = crypto.randomUUID();
       const [inD1, inKv] = await Promise.all([
         trackedGameExists(database, candidate),
-        getStoredGame(candidate, platform?.env?.GAME_STATES),
+        storedGameExists(candidate, platform?.env?.GAME_STATES),
       ]);
       if (!inD1 && !inKv) {
         gameId = candidate;

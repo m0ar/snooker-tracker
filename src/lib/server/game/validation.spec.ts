@@ -26,12 +26,12 @@ const tracked: PersistedGame = {
   revision: 0,
 };
 
-function tiedFrame(): GameEvent[] {
+function atFinalBlack(foulCount: number): GameEvent[] {
   const events: GameEvent[] = [];
   const add = (event: NewEvent) => {
     events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as GameEvent);
   };
-  for (let index = 0; index < 21; index += 1) {
+  for (let index = 0; index < foulCount; index += 1) {
     add({ type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: true });
   }
   for (let index = 0; index < 15; index += 1) {
@@ -44,10 +44,15 @@ function tiedFrame(): GameEvent[] {
     ['brown', 4],
     ['blue', 5],
     ['pink', 6],
-    ['black', 7],
   ] as const) {
     add({ type: 'POT', player: 0, color, points });
   }
+  return events;
+}
+
+function tiedFrame(): GameEvent[] {
+  const events = atFinalBlack(21);
+  append(events, { type: 'POT', player: 0, color: 'black', points: 7 });
   return events;
 }
 
@@ -107,6 +112,45 @@ describe('persisted game validation', () => {
     append(completed, { type: 'POT', player: 1, color: 'black', points: 7 });
     append(completed, { type: 'MISS', player: 1 });
     expect(validateEventHistory(completed)).toBe(false);
+  });
+
+  it('enforces the known ball-on foul minimum and terminal final-black infringements', () => {
+    const tooSmall = atFinalBlack(19);
+    append(tooSmall, { type: 'FOUL', player: 0, points: 4, lostBall: false, retakeShot: false });
+    expect(validateEventHistory(tooSmall)).toBe(false);
+
+    const tiedByFoul = atFinalBlack(19);
+    append(tiedByFoul, { type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: false });
+    expect(replayGameEvents(tiedByFoul)).toMatchObject({
+      ok: true,
+      state: { scores: [140, 140], isRespot: true, isOver: false, colorsRemaining: 1 },
+    });
+
+    const decidedByFoul = atFinalBlack(20);
+    append(decidedByFoul, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: true,
+    });
+    expect(replayGameEvents(decidedByFoul)).toMatchObject({
+      ok: true,
+      state: { scores: [140, 147], isOver: true, winner: 1 },
+    });
+    append(decidedByFoul, { type: 'MISS', player: 0 });
+    expect(validateEventHistory(decidedByFoul)).toBe(false);
+  });
+
+  it('ends a chosen respotted black on its first foul', () => {
+    const events = tiedFrame();
+    append(events, { type: 'RESPOT_TOSS_WINNER', player: 0 });
+    append(events, { type: 'RESPOT_CHOICE', player: 0, goFirst: true });
+    append(events, { type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: false });
+    expect(replayGameEvents(events)).toMatchObject({
+      ok: true,
+      state: { scores: [147, 154], isOver: true, winner: 1, isRespot: false },
+    });
   });
 
   it('enforces toss-choice ordering and actor, then continues the respotted black', () => {

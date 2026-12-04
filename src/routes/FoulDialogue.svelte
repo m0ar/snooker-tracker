@@ -1,11 +1,15 @@
 <script lang="ts">
   import { type SnookerStore } from '$lib/snooker-store';
   import { FOUL_POINTS } from '$lib/types';
+  import { minimumFoulPoints } from '$lib/state-utils';
   const { store, onClose } = $props<{
     store: SnookerStore;
     onClose: () => void;
   }>();
 
+  const allowedPoints = $derived(
+    FOUL_POINTS.filter((points) => points >= minimumFoulPoints($store.currentState)),
+  );
   let selectedPoints: (typeof FOUL_POINTS)[number] | null = $state(null);
   let lostBall = $state(false);
   let retakeShot = $state(false);
@@ -22,7 +26,7 @@
     <h2 class="mb-4 text-lg font-bold">Select Foul Points</h2>
 
     <div class="mb-4 grid grid-cols-2 gap-2">
-      {#each FOUL_POINTS as points}
+      {#each allowedPoints as points}
         <button
           class="rounded p-2 text-white"
           class:bg-red-500={selectedPoints !== points}
