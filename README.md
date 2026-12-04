@@ -6,10 +6,13 @@ Built as a progressive web app using Svelte/SvelteKit on Cloudflare Pages and Wo
 
 ## Developing 🧑‍💻
 
-Running the dev server:
+Development and production builds use the exact Node.js `24.23.0` runtime pinned in `.nvmrc` and
+`package.json`. Install and verify that runtime before installing dependencies:
 
 ```bash
 ❯ nvm use --install-if-missing
+❯ node --version
+v24.23.0
 ❯ npm ci
 ❯ npm run dev
 ```
@@ -222,4 +225,10 @@ Run the test suite:
 
 Automatically deploys to Cloudflare Pages, sending `main` to [snooker.hubinette.me](https://snooker.hubinette.me) and PR branches to temporary previews.
 
-There configuration is managed in [./terraform](terraform).
+Cloudflare Pages detects the repository's `.nvmrc` during dependency installation and production
+builds, so the build image uses Node.js `24.23.0`. Do not configure a different `NODE_VERSION` in the
+Pages build environment; if an explicit dashboard override is required, it must also be `24.23.0`.
+The build command is `npm run build`, and the direct Cloudflare adapter writes the deployable Pages
+artifact to `.svelte-kit/cloudflare` as configured by Terraform.
+
+The deployment configuration is managed in [./terraform](terraform).
