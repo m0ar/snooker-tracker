@@ -106,6 +106,35 @@ class MiniflareD1Statement {
   }
 }
 
+class FailingSessionDeletionStatement {
+  constructor(private readonly statement: D1PreparedStatement) {}
+
+  bind(...values: unknown[]): D1PreparedStatement {
+    return new FailingSessionDeletionStatement(
+      this.statement.bind(...values),
+    ) as unknown as D1PreparedStatement;
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    throw new Error('D1 session deletion unavailable');
+  }
+}
+
+function withFailingSessionDeletion(source: D1Database): D1Database {
+  return {
+    prepare(sql: string): D1PreparedStatement {
+      const statement = source.prepare(sql);
+      if (
+        sql.replace(/\s+/g, ' ').trim().toLowerCase() ===
+        'delete from sessions where token_hash = ?'
+      ) {
+        return new FailingSessionDeletionStatement(statement) as unknown as D1PreparedStatement;
+      }
+      return statement;
+    },
+  } as unknown as D1Database;
+}
+
 class MiniflareD1 {
   constructor(private readonly miniflare: Miniflare) {}
 
@@ -530,6 +559,76 @@ describe('authentication endpoints on real D1', () => {
     expect(sessions?.count).toBe(0);
   });
 
+  it('clears a presented logout token and reports unavailable revocation without D1', async () => {
+    const session = await prepareSession('user-1');
+    const cookies = new TestCookies();
+    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
+
+    const response = await callHandler(
+      logout,
+      authEvent('/api/auth/logout', '{}', { database: null, cookies }),
+    );
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(cookies.deletions).toEqual([
+      {
+        name: DEVELOPMENT_SESSION_COOKIE_NAME,
+        options: { httpOnly: true, sameSite: 'lax', path: '/', secure: false },
+      },
+    ]);
+  });
+
+  it('allows logout without a token when D1 is absent', async () => {
+    const response = await callHandler(
+      logout,
+      authEvent('/api/auth/logout', '{}', { database: null }),
+    );
+
+    expect(response.status).toBe(204);
+  });
+
+  it('clears logout cookies and reports configured D1 revocation failures', async () => {
+    await addUser();
+    const session = await prepareSession('user-1');
+    await database
+      .prepare(
+        'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(
+        session.record.tokenHash,
+        session.record.userId,
+        session.record.createdAt,
+        session.record.expiresAt,
+      )
+      .run();
+    const cookies = new TestCookies();
+    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
+
+    const response = await callHandler(
+      logout,
+      authEvent('/api/auth/logout', '{}', {
+        database: withFailingSessionDeletion(database.asDatabase()),
+        cookies,
+      }),
+    );
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(cookies.deletions).toEqual([
+      {
+        name: DEVELOPMENT_SESSION_COOKIE_NAME,
+        options: { httpOnly: true, sameSite: 'lax', path: '/', secure: false },
+      },
+    ]);
+    expect(
+      await database
+        .prepare('SELECT token_hash FROM sessions WHERE token_hash = ?')
+        .bind(session.record.tokenHash)
+        .first(),
+    ).not.toBeNull();
+  });
+
   it('keeps the hard address gate ahead of account state and returns exact Retry-After', async () => {
     const handler = _createLoginHandler({ now: () => fixedNow });
     for (let attempt = 0; attempt < LOGIN_IP_LIMIT; attempt += 1) {
@@ -776,6 +875,49 @@ describe('session hooks and anonymous compatibility', () => {
         return new Response('game');
       },
     });
+  });
+
+  it('keeps expired sessions unauthenticated and clears their cookies if cleanup fails', async () => {
+    await addUser();
+    const session = await prepareSession('user-1', 1);
+    await database
+      .prepare(
+        'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(
+        session.record.tokenHash,
+        session.record.userId,
+        session.record.createdAt,
+        session.record.expiresAt,
+      )
+      .run();
+    const cookies = new TestCookies();
+    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
+    const event = authEvent('/game', '{}', {
+      database: withFailingSessionDeletion(database.asDatabase()),
+      cookies,
+    });
+
+    await handle({
+      event,
+      resolve: async (resolvedEvent) => {
+        expect(resolvedEvent.locals.user).toBeNull();
+        return new Response('anonymous');
+      },
+    });
+
+    expect(cookies.deletions).toEqual([
+      {
+        name: DEVELOPMENT_SESSION_COOKIE_NAME,
+        options: { httpOnly: true, sameSite: 'lax', path: '/', secure: false },
+      },
+    ]);
+    expect(
+      await database
+        .prepare('SELECT token_hash FROM sessions WHERE token_hash = ?')
+        .bind(session.record.tokenHash)
+        .first(),
+    ).not.toBeNull();
   });
 
   it('continues serving anonymous game data without an authentication binding', async () => {

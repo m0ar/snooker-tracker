@@ -19,7 +19,7 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
   const production = !dev;
   const token = cookies.get(sessionCookieName(production));
   const database = platform?.env?.HISTORY_DB;
-  let revocationFailed = false;
+  let revocationFailed = Boolean(token && !database);
   if (database && token) {
     try {
       await revokeSession(database, token);
