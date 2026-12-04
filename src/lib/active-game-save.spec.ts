@@ -3,8 +3,10 @@ import { createSnookerStore, type SnookerStore } from './snooker-store';
 import type { PersistedGame } from './types';
 import {
   ActiveGameSaveCoordinator,
+  canonicalizeNavigationDestination,
   createNavigationSaveGuard,
   runAfterActiveGameSave,
+  waitForPopstateLocation,
   type NavigationAttempt,
   type NavigationIntent,
   type NavigationSaveGuard,
@@ -45,6 +47,7 @@ function navigationHarness(coordinator: ActiveGameSaveCoordinator) {
     resumed.push(intent);
     const resumedAttempt: NavigationAttempt = {
       type: intent.type === 'popstate' ? 'popstate' : 'goto',
+      source: intent.source,
       destination: intent.destination,
       delta: intent.delta,
       willUnload: false,
@@ -239,6 +242,241 @@ describe('active tracked-game transition coordination', () => {
     await tick();
     expect(resume).toHaveBeenCalledTimes(1);
     expect(resume.mock.calls[0][0]).toMatchObject({ type: 'goto', destination: '/second' });
+  });
+
+  it('matches a relative logout goto to SvelteKit absolute observation exactly once', async () => {
+    const coordinator = new ActiveGameSaveCoordinator();
+    const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+    coordinator.register(store);
+    const complete = deferred<void>();
+    const resumedNavigation = vi.fn();
+    const onError = vi.fn();
+    const guard = createNavigationSaveGuard(coordinator, vi.fn(), onError, {
+      canonicalizeDestination: (destination) =>
+        canonicalizeNavigationDestination(destination, 'https://snooker.example/game'),
+    });
+    let signOutError = '';
+
+    const logout = runAfterActiveGameSave(coordinator, async () => {
+      await guard.runBypassed({ type: 'goto', destination: '/' }, async () => {
+        resumedNavigation();
+        guard.handle({
+          type: 'goto',
+          source: 'https://snooker.example/game',
+          destination: 'https://snooker.example/',
+          willUnload: false,
+          cancel: vi.fn(),
+          complete: complete.promise,
+        });
+      });
+    }).catch(() => {
+      signOutError = 'Could not fully sign out';
+    });
+
+    await tick();
+    expect(resumedNavigation).toHaveBeenCalledOnce();
+    expect(store.isMutationLocked()).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+    complete.resolve();
+    await logout;
+    expect(signOutError).toBe('');
+    expect(store.isMutationLocked()).toBe(false);
+  });
+
+  it('waits for canceled popstate compensation before replaying the exact traversal', async () => {
+    const coordinator = new ActiveGameSaveCoordinator();
+    const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+    coordinator.register(store);
+    const origin = 'https://snooker.example';
+    const entries = [`${origin}/target`, `${origin}/middle`, `${origin}/source`];
+    let cursor = 2;
+    const popstateListeners = new Set<() => void>();
+    const traversals: number[] = [];
+    const replayComplete = deferred<void>();
+    const compensation = deferred<void>();
+    const historyTarget = {
+      location: {
+        get href() {
+          return entries[cursor];
+        },
+      },
+      addEventListener: (_type: 'popstate', listener: () => void) =>
+        void popstateListeners.add(listener),
+      removeEventListener: (_type: 'popstate', listener: () => void) =>
+        void popstateListeners.delete(listener),
+    };
+    const traverse = (delta: number, route: boolean) => {
+      traversals.push(delta);
+      setTimeout(() => {
+        const source = entries[cursor];
+        cursor += delta;
+        for (const listener of [...popstateListeners]) listener();
+        if (route) {
+          guard.handle({
+            type: 'popstate',
+            source,
+            destination: entries[cursor],
+            delta,
+            willUnload: false,
+            cancel: vi.fn(),
+            complete: replayComplete.promise,
+          });
+        }
+      }, 0);
+    };
+    const resume = vi.fn(async (intent: NavigationIntent) => {
+      traverse(intent.delta!, true);
+    });
+    const onError = vi.fn();
+    const canonicalize = (destination: string | null) =>
+      canonicalizeNavigationDestination(destination, entries[cursor]);
+    const guard = createNavigationSaveGuard(coordinator, resume, onError, {
+      canonicalizeDestination: canonicalize,
+      waitForPopstateRestore: (intent, signal) =>
+        waitForPopstateLocation(intent.source, signal, historyTarget, canonicalize, 1_000),
+    });
+
+    // The browser reaches the target before SvelteKit offers the cancellable popstate navigation.
+    cursor = 0;
+    const original = internalAttempt(entries[0], {
+      type: 'popstate',
+      source: entries[2],
+      delta: -2,
+      cancel: vi.fn(() => {
+        void compensation.promise.then(() => traverse(2, false));
+      }),
+    });
+    guard.handle(original);
+    await tick();
+    expect(original.cancel).toHaveBeenCalledOnce();
+    expect(resume).not.toHaveBeenCalled();
+    expect(cursor).toBe(0);
+    expect(store.isMutationLocked()).toBe(true);
+
+    compensation.resolve();
+    await tick();
+    await tick();
+    await tick();
+    expect(traversals).toEqual([2, -2]);
+    expect(resume).toHaveBeenCalledWith({
+      type: 'popstate',
+      source: '/source',
+      destination: '/target',
+      delta: -2,
+    });
+    expect(cursor).toBe(0);
+    expect(popstateListeners.size).toBe(0);
+    expect(store.isMutationLocked()).toBe(true);
+
+    replayComplete.resolve();
+    await tick();
+    expect(onError).not.toHaveBeenCalled();
+    expect(store.isMutationLocked()).toBe(false);
+  });
+
+  it.each(['resolve', 'reject'] as const)(
+    'ignores stale A completion (%s) and continues superseding navigation B',
+    async (settlement) => {
+      const coordinator = new ActiveGameSaveCoordinator();
+      const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+      coordinator.register(store);
+      const completions = [deferred<void>(), deferred<void>()];
+      const resumed: NavigationIntent[] = [];
+      const onError = vi.fn();
+      const resume = vi.fn(async (intent: NavigationIntent) => {
+        const complete = completions[resumed.length];
+        resumed.push(intent);
+        guard.handle({
+          type: 'goto',
+          source: '/source',
+          destination: intent.destination,
+          willUnload: false,
+          cancel: vi.fn(),
+          complete: complete.promise,
+        });
+      });
+      const guard = createNavigationSaveGuard(coordinator, resume, onError);
+
+      guard.handle(internalAttempt('/a'));
+      await tick();
+      expect(resumed.map(({ destination }) => destination)).toEqual(['/a']);
+      guard.handle(internalAttempt('/b', { type: 'goto' }));
+      await tick();
+      await tick();
+      expect(resumed.map(({ destination }) => destination)).toEqual(['/a', '/b']);
+
+      if (settlement === 'resolve') completions[0].resolve();
+      else completions[0].reject(new Error('late A failure'));
+      completions[1].resolve();
+      await tick();
+      expect(onError).not.toHaveBeenCalled();
+      expect(store.isMutationLocked()).toBe(false);
+    },
+  );
+
+  it('surfaces the current resumed-navigation failure and releases its lock', async () => {
+    const coordinator = new ActiveGameSaveCoordinator();
+    const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+    coordinator.register(store);
+    const completion = deferred<void>();
+    const onError = vi.fn();
+    const guard = createNavigationSaveGuard(
+      coordinator,
+      vi.fn(async (intent: NavigationIntent) => {
+        guard.handle({
+          type: 'goto',
+          source: '/source',
+          destination: intent.destination,
+          willUnload: false,
+          cancel: vi.fn(),
+          complete: completion.promise,
+        });
+      }),
+      onError,
+    );
+
+    guard.handle(internalAttempt('/authoritative'));
+    await tick();
+    expect(store.isMutationLocked()).toBe(true);
+    completion.reject(new Error('current navigation failed'));
+    await tick();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(store.isMutationLocked()).toBe(false);
+  });
+
+  it('invalidates a running navigation on unload and ignores its late rejection', async () => {
+    const coordinator = new ActiveGameSaveCoordinator();
+    const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+    coordinator.register(store);
+    const completion = deferred<void>();
+    const onError = vi.fn();
+    const guard = createNavigationSaveGuard(
+      coordinator,
+      vi.fn(async (intent: NavigationIntent) => {
+        guard.handle({
+          type: 'goto',
+          source: '/source',
+          destination: intent.destination,
+          willUnload: false,
+          cancel: vi.fn(),
+          complete: completion.promise,
+        });
+      }),
+      onError,
+    );
+
+    guard.handle(internalAttempt('/a'));
+    await tick();
+    expect(store.isMutationLocked()).toBe(true);
+    const unload = internalAttempt('https://external.example/', { willUnload: true });
+    guard.handle(unload);
+    await tick();
+    expect(unload.cancel).not.toHaveBeenCalled();
+    expect(store.isMutationLocked()).toBe(false);
+
+    completion.reject(new Error('late unload-invalidated failure'));
+    await tick();
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('holds the same lock through delayed logout and unlocks after request failure', async () => {

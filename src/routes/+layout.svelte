@@ -3,8 +3,10 @@
   import { onMount } from 'svelte';
   import {
     activeGameSave,
+    canonicalizeNavigationDestination,
     createNavigationSaveGuard,
     runAfterActiveGameSave,
+    waitForPopstateLocation,
   } from '$lib/active-game-save';
   import '../app.css';
 
@@ -12,6 +14,9 @@
   let loggingOut = $state(false);
   let logoutError = $state('');
   let navigationSaveError = $state('');
+
+  const canonicalizeDestination = (destination: string | null) =>
+    canonicalizeNavigationDestination(destination, window.location.href);
 
   const navigationGuard = createNavigationSaveGuard(
     activeGameSave,
@@ -25,11 +30,17 @@
     () => {
       navigationSaveError = 'The game could not be saved. Navigation was cancelled; try again.';
     },
+    {
+      canonicalizeDestination,
+      waitForPopstateRestore: (intent, signal) =>
+        waitForPopstateLocation(intent.source, signal, window, canonicalizeDestination),
+    },
   );
 
   beforeNavigate((navigation) => {
     navigationGuard.handle({
       type: navigation.type,
+      source: navigation.from?.url.href ?? null,
       destination: navigation.to?.url.href ?? null,
       delta: navigation.delta,
       willUnload: navigation.willUnload,

@@ -141,6 +141,7 @@ export type NavigationIntentType = 'form' | 'leave' | 'link' | 'goto' | 'popstat
 export interface NavigationIntent {
   type: NavigationIntentType;
   destination: string | null;
+  source?: string | null;
   delta?: number;
 }
 
@@ -156,87 +157,230 @@ export interface NavigationSaveGuard {
   runBypassed: <T>(intent: NavigationIntent, action: () => Promise<T>) => Promise<T>;
 }
 
+export interface NavigationSaveGuardOptions {
+  canonicalizeDestination?: (destination: string | null) => string | null;
+  waitForPopstateRestore?: (intent: NavigationIntent, signal: AbortSignal) => Promise<void>;
+}
+
+export interface PopstateLocationTarget {
+  readonly location: { readonly href: string };
+  addEventListener(type: 'popstate', listener: () => void): void;
+  removeEventListener(type: 'popstate', listener: () => void): void;
+}
+
+/** Represents same-origin URLs by pathname/search/hash so goto paths and SvelteKit URLs compare. */
+export function canonicalizeNavigationDestination(
+  destination: string | null,
+  base?: string,
+): string | null {
+  if (destination === null) return null;
+  try {
+    const fallbackBase = 'http://navigation.invalid/';
+    const resolvedBase = new URL(base ?? fallbackBase, fallbackBase);
+    const url = new URL(destination, resolvedBase);
+    if (base === undefined || url.origin === resolvedBase.origin) {
+      return `${url.pathname}${url.search}${url.hash}`;
+    }
+    return url.href;
+  } catch {
+    return destination;
+  }
+}
+
+/** Waits for SvelteKit's compensating traversal to restore the canceled popstate source. */
+export function waitForPopstateLocation(
+  source: string | null | undefined,
+  signal: AbortSignal,
+  target: PopstateLocationTarget,
+  canonicalize: (destination: string | null) => string | null = canonicalizeNavigationDestination,
+  timeoutMs = 5_000,
+): Promise<void> {
+  if (source === null || source === undefined) {
+    return Promise.reject(new Error('Canceled popstate had no source location'));
+  }
+  if (signal.aborted) return Promise.reject(new Error('Navigation intent was superseded'));
+  if (canonicalize(target.location.href) === source) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (cause?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      target.removeEventListener('popstate', onPopstate);
+      signal.removeEventListener('abort', onAbort);
+      if (cause) reject(cause);
+      else resolve();
+    };
+    const onPopstate = () => {
+      if (canonicalize(target.location.href) === source) finish();
+    };
+    const onAbort = () => finish(new Error('Navigation intent was superseded'));
+    const timeout = setTimeout(
+      () => finish(new Error('Canceled popstate source was not restored')),
+      timeoutMs,
+    );
+    target.addEventListener('popstate', onPopstate);
+    signal.addEventListener('abort', onAbort, { once: true });
+    // Do not miss a restoration between the first check and listener registration.
+    onPopstate();
+  });
+}
+
 const sameIntent = (left: NavigationIntent, right: NavigationIntent) =>
-  left.type === right.type && left.destination === right.destination && left.delta === right.delta;
+  left.type === right.type &&
+  left.destination === right.destination &&
+  (left.type !== 'popstate' || left.source === right.source) &&
+  left.delta === right.delta;
 
 const resumedIntent = (intent: NavigationIntent): NavigationIntent =>
   intent.type === 'popstate'
     ? intent
-    : { type: 'goto', destination: intent.destination, delta: undefined };
+    : {
+        type: 'goto',
+        destination: intent.destination,
+        ...(intent.source !== undefined ? { source: intent.source } : {}),
+      };
 
 /** Cancels internal navigation, atomically quiesces the game, then resumes only the latest intent. */
 export function createNavigationSaveGuard(
   coordinator: ActiveGameSaveCoordinator,
   resume: (intent: NavigationIntent) => Promise<void>,
   onError: () => void,
+  options: NavigationSaveGuardOptions = {},
 ): NavigationSaveGuard {
-  let nextIntentId = 0;
+  const canonicalize = options.canonicalizeDestination ?? canonicalizeNavigationDestination;
+  const waitForPopstateRestore = options.waitForPopstateRestore ?? (() => Promise.resolve());
+  let generation = 0;
   let pending: (NavigationIntent & { id: number }) | null = null;
   let transitionRunning = false;
+  let active: { id: number; controller: AbortController } | null = null;
   let bypass: {
+    id: number;
     intent: NavigationIntent;
     observed: Promise<{ complete: Promise<void> }>;
     resolve: (value: { complete: Promise<void> }) => void;
     reject: (cause: Error) => void;
   } | null = null;
 
-  const runBypassed = async <T>(intent: NavigationIntent, action: () => Promise<T>): Promise<T> => {
-    const expected = resumedIntent(intent);
+  const normalizeIntent = (intent: NavigationIntent): NavigationIntent => ({
+    type: intent.type,
+    destination: canonicalize(intent.destination),
+    ...(intent.source !== undefined ? { source: canonicalize(intent.source) } : {}),
+    ...(intent.delta !== undefined ? { delta: intent.delta } : {}),
+  });
+
+  const abortActive = () => active?.controller.abort();
+
+  const runBypassedFor = async <T>(
+    intent: NavigationIntent,
+    action: () => Promise<T>,
+    id: number,
+    signal: AbortSignal,
+  ): Promise<T> => {
+    const expected = resumedIntent(normalizeIntent(intent));
     let resolve!: (value: { complete: Promise<void> }) => void;
     let reject!: (cause: Error) => void;
     const observed = new Promise<{ complete: Promise<void> }>((onResolve, onReject) => {
       resolve = onResolve;
       reject = onReject;
     });
-    const marker = { intent: expected, observed, resolve, reject };
+    const marker = { id, intent: expected, observed, resolve, reject };
     bypass?.reject(new Error('Navigation intent was superseded'));
     bypass = marker;
+
+    const aborted = new Promise<never>((_, onReject) => {
+      if (signal.aborted) onReject(new Error('Navigation intent was superseded'));
+      else {
+        signal.addEventListener(
+          'abort',
+          () => onReject(new Error('Navigation intent was superseded')),
+          { once: true },
+        );
+      }
+    });
     try {
-      const [result, observation] = await Promise.all([action(), observed]);
-      await observation.complete;
-      return result;
+      return await Promise.race([
+        (async () => {
+          const [result, observation] = await Promise.all([action(), observed]);
+          await observation.complete;
+          return result;
+        })(),
+        aborted,
+      ]);
     } finally {
       if (bypass === marker) bypass = null;
+    }
+  };
+
+  const runBypassed = async <T>(intent: NavigationIntent, action: () => Promise<T>): Promise<T> => {
+    const id = ++generation;
+    pending = null;
+    abortActive();
+    const controller = new AbortController();
+    active = { id, controller };
+    try {
+      return await runBypassedFor(intent, action, id, controller.signal);
+    } finally {
+      if (active?.id === id) active = null;
     }
   };
 
   const processPending = () => {
     if (transitionRunning) return;
     transitionRunning = true;
-    let reachedNavigation = false;
+    const startedAtGeneration = generation;
+    let selectedId: number | null = null;
     void coordinator
       .runQuiesced(async () => {
-        reachedNavigation = true;
         const queued = pending;
         if (!queued) return;
         pending = null;
+        selectedId = queued.id;
+        if (queued.id !== generation) return;
+
         const intent: NavigationIntent = {
           type: queued.type,
           destination: queued.destination,
-          delta: queued.delta,
+          ...(queued.source !== undefined ? { source: queued.source } : {}),
+          ...(queued.delta !== undefined ? { delta: queued.delta } : {}),
         };
-        await runBypassed(intent, () => resume(intent));
+        const controller = new AbortController();
+        active = { id: queued.id, controller };
+        try {
+          if (intent.type === 'popstate') {
+            await waitForPopstateRestore(intent, controller.signal);
+          }
+          if (controller.signal.aborted || queued.id !== generation) return;
+          await runBypassedFor(intent, () => resume(intent), queued.id, controller.signal);
+        } finally {
+          if (active?.id === queued.id) active = null;
+        }
       })
       .catch(() => {
-        // A failed save suppresses every destination that depended on it. If navigation itself
-        // failed, retain only a newer intent that arrived after that navigation had started.
-        if (!reachedNavigation) pending = null;
-        onError();
+        if (selectedId !== null) {
+          // Completion, rejection, timeout, and abort belong only to their originating generation.
+          if (selectedId === generation) onError();
+          return;
+        }
+        // A save failed before an intent was selected. A newer internal intent still depended on
+        // that save; an unload did not and must not receive a stale in-app error.
+        if (pending) {
+          pending = null;
+          onError();
+        } else if (generation === startedAtGeneration) {
+          onError();
+        }
       })
       .finally(() => {
         transitionRunning = false;
-        // An intent arriving while resumed navigation was completing still gets its own atomic turn.
         if (pending) processPending();
       });
   };
 
   return {
     handle(attempt) {
-      const intent: NavigationIntent = {
-        type: attempt.type,
-        destination: attempt.destination,
-        delta: attempt.delta,
-      };
+      const intent = normalizeIntent(attempt);
       if (bypass && sameIntent(bypass.intent, intent)) {
         const marker = bypass;
         bypass = null;
@@ -250,18 +394,26 @@ export function createNavigationSaveGuard(
       }
 
       if (attempt.willUnload) {
-        nextIntentId += 1;
+        generation += 1;
         pending = null;
+        abortActive();
         // External links are allowed to continue to beforeunload, where the browser owns the dirty
         // confirmation. SvelteKit uses cancellation of a true leave to request that native prompt.
         if (attempt.type === 'leave' && coordinator.hasPendingSave()) attempt.cancel();
         return;
       }
 
-      if (!coordinator.hasActiveGame()) return;
+      if (!coordinator.hasActiveGame()) {
+        generation += 1;
+        pending = null;
+        abortActive();
+        return;
+      }
 
       attempt.cancel();
-      pending = { ...intent, id: ++nextIntentId };
+      const id = ++generation;
+      pending = { ...intent, id };
+      abortActive();
       processPending();
     },
     runBypassed,
