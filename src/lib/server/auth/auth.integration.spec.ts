@@ -13,6 +13,7 @@ import { POST as saveGame } from '../../../routes/api/game/[id]/+server';
 import { GET as getGame } from '../../../routes/api/game/[id]/+server';
 import { POST as createTrackedGame } from '../../../routes/api/game/+server';
 import { GET as searchUsers } from '../../../routes/api/users/search/+server';
+import { GET as getStatistics } from '../../../routes/api/statistics/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
 import { _clearLocalGameStore, _putRawLocalGame, putStoredGame } from '../game/storage';
 import { replayGameEvents } from '$lib/state-utils';
@@ -327,6 +328,66 @@ async function addUser(username = 'PlayerOne', id = 'user-1'): Promise<void> {
       1,
       1,
     )
+    .run();
+}
+
+async function addCompletedStatisticsGame(input: {
+  gameId: string;
+  playerOneId: string;
+  playerTwoId: string;
+  scores: [number, number];
+  winnerSlot: 0 | 1;
+  potChains: [number, number];
+  highestBreaks: [number, number];
+}): Promise<void> {
+  await database
+    .prepare(
+      `INSERT INTO tracked_games (
+        game_id, creator_id, player_one_id, player_one_username,
+        player_two_id, player_two_username, events_json, state_json,
+        revision, status, created_at, updated_at,
+        player_one_score, player_two_score, winner_slot, winner_id,
+        player_one_longest_pot_chain, player_two_longest_pot_chain,
+        player_one_highest_break, player_two_highest_break, completed_at
+      ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', ?, 1, 'completed', 1, 2,
+        ?, ?, ?, ?, ?, ?, ?, ?, 2)`,
+    )
+    .bind(
+      input.gameId,
+      input.playerOneId,
+      input.playerOneId,
+      input.playerTwoId,
+      JSON.stringify({
+        isOver: true,
+        winner: input.winnerSlot,
+        scores: input.scores,
+      }),
+      input.scores[0],
+      input.scores[1],
+      input.winnerSlot,
+      input.winnerSlot === 0 ? input.playerOneId : input.playerTwoId,
+      input.potChains[0],
+      input.potChains[1],
+      input.highestBreaks[0],
+      input.highestBreaks[1],
+    )
+    .run();
+}
+
+async function addActiveStatisticsGame(
+  gameId: string,
+  playerOneId: string,
+  playerTwoId: string,
+): Promise<void> {
+  await database
+    .prepare(
+      `INSERT INTO tracked_games (
+        game_id, creator_id, player_one_id, player_one_username,
+        player_two_id, player_two_username, events_json, state_json,
+        revision, status, created_at, updated_at
+      ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', '{"isOver":false}', 0, 'active', 1, 1)`,
+    )
+    .bind(gameId, playerOneId, playerOneId, playerTwoId)
     .run();
 }
 
@@ -1718,5 +1779,259 @@ describe('safe user discovery and tracked games', () => {
       .prepare('SELECT COUNT(*) AS count FROM tracked_games')
       .first<{ count: number }>();
     expect(trackedRows?.count).toBe(0);
+  });
+});
+
+describe('real D1 player statistics', () => {
+  it('normalizes both player slots and separates career totals from head-to-head totals', async () => {
+    await addUser('Alice', 'alice-id');
+    await addUser('Bob', 'bob-id');
+    await addUser('Cara', 'cara-id');
+    await addCompletedStatisticsGame({
+      gameId: 'alice-bob-one',
+      playerOneId: 'alice-id',
+      playerTwoId: 'bob-id',
+      scores: [40, 70],
+      winnerSlot: 1,
+      potChains: [4, 6],
+      highestBreaks: [22, 35],
+    });
+    await addCompletedStatisticsGame({
+      gameId: 'bob-alice-two',
+      playerOneId: 'bob-id',
+      playerTwoId: 'alice-id',
+      scores: [55, 80],
+      winnerSlot: 1,
+      potChains: [7, 3],
+      highestBreaks: [30, 45],
+    });
+    await addCompletedStatisticsGame({
+      gameId: 'alice-cara',
+      playerOneId: 'alice-id',
+      playerTwoId: 'cara-id',
+      scores: [10, 100],
+      winnerSlot: 1,
+      potChains: [8, 9],
+      highestBreaks: [50, 60],
+    });
+    await addCompletedStatisticsGame({
+      gameId: 'bob-cara',
+      playerOneId: 'bob-id',
+      playerTwoId: 'cara-id',
+      scores: [5, 4],
+      winnerSlot: 0,
+      potChains: [10, 2],
+      highestBreaks: [70, 4],
+    });
+    await addActiveStatisticsGame('active-alice-bob', 'alice-id', 'bob-id');
+    _putRawLocalGame(
+      'forged-history',
+      JSON.stringify({
+        creatorId: 'alice-id',
+        participants: [{ userId: 'alice-id' }, { userId: 'bob-id' }],
+        status: 'completed',
+      }),
+    );
+
+    const response = (await getStatistics({
+      url: new URL(`${origin}/api/statistics?opponent=bob-id`),
+      locals: { user: { id: 'alice-id', username: 'Alice' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual({
+      current: {
+        user: { id: 'alice-id', username: 'Alice' },
+        metrics: {
+          gamesPlayed: 3,
+          wins: 1,
+          losses: 2,
+          cumulativeScore: 130,
+          longestPotChain: 8,
+          highestBreak: 50,
+        },
+      },
+      opponent: {
+        user: { id: 'bob-id', username: 'Bob' },
+        metrics: {
+          gamesPlayed: 3,
+          wins: 2,
+          losses: 1,
+          cumulativeScore: 130,
+          longestPotChain: 10,
+          highestBreak: 70,
+        },
+      },
+      headToHead: {
+        gamesPlayed: 2,
+        players: [
+          {
+            user: { id: 'alice-id', username: 'Alice' },
+            metrics: {
+              gamesPlayed: 2,
+              wins: 1,
+              losses: 1,
+              cumulativeScore: 120,
+              longestPotChain: 4,
+              highestBreak: 45,
+            },
+          },
+          {
+            user: { id: 'bob-id', username: 'Bob' },
+            metrics: {
+              gamesPlayed: 2,
+              wins: 1,
+              losses: 1,
+              cumulativeScore: 125,
+              longestPotChain: 7,
+              highestBreak: 35,
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it('returns explicit zero metrics for careers and pairs with no completed meetings', async () => {
+    await addUser('NewPlayer', 'new-id');
+    await addUser('OtherPlayer', 'other-id');
+
+    const career = (await getStatistics({
+      url: new URL(`${origin}/api/statistics`),
+      locals: { user: { id: 'new-id', username: 'NewPlayer' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(await career.json()).toEqual({
+      current: {
+        user: { id: 'new-id', username: 'NewPlayer' },
+        metrics: {
+          gamesPlayed: 0,
+          wins: 0,
+          losses: 0,
+          cumulativeScore: 0,
+          longestPotChain: 0,
+          highestBreak: 0,
+        },
+      },
+    });
+
+    const matchup = (await getStatistics({
+      url: new URL(`${origin}/api/statistics?opponent=other-id`),
+      locals: { user: { id: 'new-id', username: 'NewPlayer' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    const payload = (await matchup.json()) as {
+      headToHead: { gamesPlayed: number; players: Array<{ metrics: { gamesPlayed: number } }> };
+    };
+    expect(payload.headToHead.gamesPlayed).toBe(0);
+    expect(payload.headToHead.players.map((player) => player.metrics.gamesPlayed)).toEqual([0, 0]);
+  });
+
+  it('excludes completed rows that violate result/state consistency', async () => {
+    await addUser('Alice', 'alice-id');
+    await addUser('Bob', 'bob-id');
+    await database.batch([
+      database.prepare('PRAGMA ignore_check_constraints = ON'),
+      database.prepare(`
+        INSERT INTO tracked_games (
+          game_id, creator_id, player_one_id, player_one_username,
+          player_two_id, player_two_username, events_json, state_json,
+          revision, status, created_at, updated_at,
+          player_one_score, player_two_score, winner_slot, winner_id,
+          player_one_longest_pot_chain, player_two_longest_pot_chain,
+          player_one_highest_break, player_two_highest_break, completed_at
+        ) VALUES (
+          'inconsistent', 'alice-id', 'alice-id', 'Alice', 'bob-id', 'Bob', '[]',
+          '{"isOver":true,"winner":0,"scores":[999,1]}', 1, 'completed', 1, 2,
+          10, 1, 0, 'alice-id', 1, 1, 10, 1, 2
+        )
+      `),
+      database.prepare('PRAGMA ignore_check_constraints = OFF'),
+    ]);
+
+    const response = (await getStatistics({
+      url: new URL(`${origin}/api/statistics`),
+      locals: { user: { id: 'alice-id', username: 'Alice' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    const payload = (await response.json()) as { current: { metrics: { gamesPlayed: number } } };
+    expect(payload.current.metrics.gamesPlayed).toBe(0);
+  });
+
+  it('enforces endpoint authentication, input bounds, existence, safe DTOs, and availability', async () => {
+    await addUser('Alice', 'alice-id');
+    await addUser('Bob', 'bob-id');
+    const eventFor = (
+      url: string,
+      user: { id: string; username: string } | null,
+      selectedDatabase: D1Database | null = database.asDatabase(),
+    ) =>
+      ({
+        url: new URL(`${origin}${url}`),
+        locals: { user },
+        platform: selectedDatabase ? { env: { HISTORY_DB: selectedDatabase } } : undefined,
+      }) as unknown as RequestEvent;
+
+    const anonymous = (await getStatistics(eventFor('/api/statistics', null))) as Response;
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get('cache-control')).toBe('no-store');
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics?opponent=alice-id', { id: 'alice-id', username: 'Alice' }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        (await getStatistics(
+          eventFor(`/api/statistics?opponent=${'x'.repeat(129)}`, {
+            id: 'alice-id',
+            username: 'Alice',
+          }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics?opponent=missing-id', {
+            id: 'alice-id',
+            username: 'Alice',
+          }),
+        )) as Response
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics', { id: 'alice-id', username: 'Alice' }, null),
+        )) as Response
+      ).status,
+    ).toBe(503);
+
+    const failingDatabase = {
+      prepare: () => {
+        throw new Error('D1 unavailable');
+      },
+    } as unknown as D1Database;
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics', { id: 'alice-id', username: 'Alice' }, failingDatabase),
+        )) as Response
+      ).status,
+    ).toBe(503);
+
+    const safe = (await getStatistics(
+      eventFor('/api/statistics?opponent=bob-id', { id: 'alice-id', username: 'Alice' }),
+    )) as Response;
+    expect(safe.status).toBe(200);
+    const serialized = JSON.stringify(await safe.json());
+    expect(serialized).not.toContain('password');
+    expect(serialized).not.toContain('session');
+    expect(safe.headers.get('cache-control')).toBe('no-store');
   });
 });

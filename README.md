@@ -129,7 +129,34 @@ event legitimately returns the row to active and atomically clears every result 
 `completed_at`. A later legal completion writes one replacement result and a new completion time on
 the same game row. Reads replay and re-check stored state and result values, failing closed on any
 mismatch. KV-only and forged/pre-cutover games never enter this path and remain ineligible for
-results. No aggregate statistics API or page is provided yet.
+results.
+
+### Player statistics
+
+Signed-in players can open **Stats** from the main navigation. The page always shows their career
+summary and reuses the bounded registered-username prefix search to select a different player. A
+selection adds that player's career summary and an unordered head-to-head comparison. Navigating
+there uses normal internal routing, so an active tracked frame is saved before the route changes.
+Personalized statistics and search responses use `Cache-Control: no-store`.
+
+Statistics include only authoritative `tracked_games` rows whose status is `completed` and whose
+queryable result columns are internally consistent. Active frames, anonymous/legacy KV links, and
+unverified pre-cutover documents do not count. Career totals include completed frames against every
+registered opponent; head-to-head totals include the same metrics for only the selected pair,
+regardless of which participant slot each player occupied or who created the frame.
+
+- **Games, wins, and losses** count completed frames. The stored winner ID determines the winner;
+  final score is never used as a win count.
+- **Cumulative score** is the sum of that player's final frame points.
+- **Longest pot chain** and **highest break** are maxima across the included frames, measured in
+  pots and points respectively.
+- **Win rate** is wins divided by games and displayed to at most one decimal place. With no games,
+  all totals/maxima are zero and the win rate is explicitly `0%`.
+
+`GET /api/statistics` returns the authenticated player's career summary. Supplying one validated
+`opponent` user ID returns both career summaries plus their head-to-head totals. The contract sends
+integer games/wins rather than a floating-point ratio so clients can format the rate consistently;
+user objects contain only ID and username.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview

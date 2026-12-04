@@ -107,7 +107,8 @@
   <nav class="mx-auto flex max-w-4xl items-center justify-between px-4 py-3" aria-label="Main">
     <a class="font-bold text-green-700" href="/">Snooker Tracker</a>
     {#if data.user}
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center justify-end gap-3">
+        <a class="text-sm font-medium text-blue-700 hover:underline" href="/stats">Stats</a>
         <span class="text-sm text-gray-700">Signed in as <strong>{data.user.username}</strong></span
         >
         <button
