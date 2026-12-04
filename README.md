@@ -44,7 +44,31 @@ login clears that account counter but not its client-address counter. Client add
 only from SvelteKit's trusted platform `getClientAddress()` implementation, not request
 headers read by application code. Rate-limit keys are SHA-256 digests, counters saturate at
 31, expired rows are removed in bounded batches of 100, and each key occupies at most one
-row. Apply migration `0002_auth_rate_limits.sql` before deploying these handlers.
+row.
+
+A saturated account returns `429`, `Retry-After`, and a JSON challenge contract containing
+`challengeRequired: true` and `challenge: { provider: "turnstile", siteKey }`. A retry may
+add the single optional `challengeToken` field alongside `username` and `password`. Every
+retry still consumes the hard client-address gate. A valid token is bound to the trusted
+client address during server-side Cloudflare Siteverify validation and permits one password
+verification without clearing the account throttle first. Cloudflare Siteverify enforces the
+short-lived token's single-use property, so concurrent or replayed verification cannot permit
+another password attempt. Only a successful password verification clears the account counter.
+Apply all migrations through `0002_auth_rate_limits.sql` before deploying these handlers.
+
+Production requires a managed Turnstile widget and both Pages environment bindings:
+
+- `TURNSTILE_SITE_KEY` is the widget's public site key.
+- `TURNSTILE_SECRET_KEY` is the widget secret and must be configured as an encrypted Pages
+  secret, never as a Terraform value, state entry, source file, or log value.
+
+In the Turnstile dashboard, allow both the production custom hostname
+`snooker.hubinette.me` and the direct Pages hostname `snooker-tracker.pages.dev` (and add any
+future preview hostname explicitly before enabling previews). Configure the two bindings for
+the Pages **production** environment in the Cloudflare dashboard; keep the secret encrypted.
+Missing, invalid, or unavailable Turnstile configuration never bypasses throttling: saturated
+logins continue to receive the generic challenge-required response and no password KDF runs.
+The site key is intentionally public; the secret is used only by the server-side binding.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview

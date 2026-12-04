@@ -8,6 +8,8 @@ declare global {
       env: {
         GAME_STATES: KVNamespace;
         HISTORY_DB: D1Database;
+        TURNSTILE_SITE_KEY?: string;
+        TURNSTILE_SECRET_KEY?: string;
       };
       context: {
         waitUntil(promise: Promise<unknown>): void;

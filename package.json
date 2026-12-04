@@ -25,6 +25,7 @@
     "eslint-plugin-svelte": "^2.36.0",
     "globals": "^15.0.0",
     "husky": "^9.1.6",
+    "miniflare": "^4.20260730.0",
     "pino-pretty": "^13.0.0",
     "prettier": "^3.3.2",
     "prettier-plugin-svelte": "^3.2.6",

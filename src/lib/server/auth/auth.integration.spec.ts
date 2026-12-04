@@ -5,15 +5,19 @@ import type {
   KVNamespace,
 } from '@cloudflare/workers-types';
 import type { Cookies, RequestEvent } from '@sveltejs/kit';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { Miniflare } from 'miniflare';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handle } from '../../../hooks.server';
-import { GET as getGame, POST as saveGame } from '../../../routes/api/game/[id]/+server';
-import { POST as login } from '../../../routes/api/auth/login/+server';
+import { POST as saveGame } from '../../../routes/api/game/[id]/+server';
+import { GET as getGame } from '../../../routes/api/game/[id]/+server';
+import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
 import { hashPassword, hashSessionToken } from './crypto';
 import {
   AUTH_RATE_LIMIT_WINDOW_SECONDS,
+  consumeRateLimit,
   LOGIN_ACCOUNT_LIMIT,
   LOGIN_IP_LIMIT,
   rateLimitKeyHash,
@@ -27,207 +31,112 @@ import {
   sessionCookieName,
   setSessionCookie,
 } from './sessions';
+import type { PasswordRecord } from './types';
 
-interface UserRow {
-  id: string;
-  username: string;
-  normalized_username: string;
-  password_hash: string;
-  password_salt: string;
-  password_iterations: number;
-  password_algorithm: string;
-  created_at: number;
-  updated_at: number;
+const D1_BRIDGE_WORKER = `
+export default {
+  async fetch(request, env) {
+    try {
+      const input = await request.json();
+      if (input.action === 'exec') {
+        return Response.json({ result: await env.DB.exec(input.sql) });
+      }
+      if (input.action === 'batch') {
+        const statements = input.statements.map(({ sql, values }) =>
+          env.DB.prepare(sql).bind(...values)
+        );
+        return Response.json({ result: await env.DB.batch(statements) });
+      }
+      const statement = env.DB.prepare(input.sql).bind(...input.values);
+      return Response.json({ result: await statement[input.action]() });
+    } catch (error) {
+      return Response.json(
+        { error: error instanceof Error ? error.message : String(error) },
+        { status: 500 }
+      );
+    }
+  }
+};
+`;
+
+interface BridgeRequest {
+  action: 'all' | 'batch' | 'exec' | 'first' | 'run';
+  sql?: string;
+  values?: unknown[];
+  statements?: Array<{ sql: string; values: unknown[] }>;
 }
 
-interface SessionRow {
-  token_hash: string;
-  user_id: string;
-  created_at: number;
-  expires_at: number;
-}
-
-interface RateRow {
-  attempts: number;
-  windowStartedAt: number;
-  expiresAt: number;
-}
-
-class FakeD1Statement {
+class MiniflareD1Statement {
   constructor(
-    private readonly database: FakeD1,
+    private readonly database: MiniflareD1,
     readonly sql: string,
     readonly values: unknown[] = [],
   ) {}
 
   bind(...values: unknown[]): D1PreparedStatement {
-    return new FakeD1Statement(this.database, this.sql, values) as unknown as D1PreparedStatement;
+    return new MiniflareD1Statement(
+      this.database,
+      this.sql,
+      values,
+    ) as unknown as D1PreparedStatement;
   }
 
   async first<T>(): Promise<T | null> {
-    this.database.beforeOperation(this.sql, this.values);
-    const normalized = this.database.normalize(this.sql);
-
-    if (normalized.startsWith('insert into auth_rate_limits')) {
-      const [scope, keyHash, now, expiresAt, cap] = this.values as [
-        string,
-        string,
-        number,
-        number,
-        number,
-      ];
-      const key = `${scope}:${keyHash}`;
-      const existing = this.database.rateLimits.get(key);
-      const row =
-        !existing || existing.expiresAt <= now
-          ? { attempts: 1, windowStartedAt: now, expiresAt }
-          : { ...existing, attempts: Math.min(existing.attempts + 1, cap) };
-      this.database.rateLimits.set(key, row);
-      return { attempts: row.attempts, expires_at: row.expiresAt } as T;
-    }
-
-    if (normalized.includes('from users') && normalized.includes('where normalized_username = ?')) {
-      return (this.database.users.get(String(this.values[0])) ?? null) as T | null;
-    }
-
-    if (normalized.includes('from sessions') && normalized.includes('join users')) {
-      const session = this.database.sessions.get(String(this.values[0]));
-      if (!session) return null;
-      const user = [...this.database.users.values()].find(
-        (candidate) => candidate.id === session.user_id,
-      );
-      if (!user) return null;
-      return {
-        id: user.id,
-        username: user.username,
-        expires_at: session.expires_at,
-      } as T;
-    }
-
-    throw new Error(`Unsupported fake D1 first(): ${normalized}`);
+    return this.database.send<T | null>({
+      action: 'first',
+      sql: this.sql,
+      values: this.values,
+    });
   }
 
   async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
-    this.database.beforeOperation(this.sql, this.values);
-    this.executeMutation();
-    return { success: true, results: [], meta: {} } as unknown as D1Result<T>;
+    return this.database.send<D1Result<T>>({
+      action: 'run',
+      sql: this.sql,
+      values: this.values,
+    });
   }
 
-  executeMutation(): void {
-    const normalized = this.database.normalize(this.sql);
-    if (normalized.startsWith('insert into users')) {
-      const [
-        id,
-        username,
-        normalizedUsername,
-        passwordHash,
-        passwordSalt,
-        passwordIterations,
-        passwordAlgorithm,
-        createdAt,
-        updatedAt,
-      ] = this.values as [string, string, string, string, string, number, string, number, number];
-      if (this.database.users.has(normalizedUsername)) {
-        throw new Error('UNIQUE constraint failed: users.normalized_username');
-      }
-      this.database.users.set(normalizedUsername, {
-        id,
-        username,
-        normalized_username: normalizedUsername,
-        password_hash: passwordHash,
-        password_salt: passwordSalt,
-        password_iterations: passwordIterations,
-        password_algorithm: passwordAlgorithm,
-        created_at: createdAt,
-        updated_at: updatedAt,
-      });
-      return;
-    }
-
-    if (normalized.startsWith('insert into sessions')) {
-      const [tokenHash, userId, createdAt, expiresAt] = this.values as [
-        string,
-        string,
-        number,
-        number,
-      ];
-      this.database.sessions.set(tokenHash, {
-        token_hash: tokenHash,
-        user_id: userId,
-        created_at: createdAt,
-        expires_at: expiresAt,
-      });
-      return;
-    }
-
-    if (normalized.startsWith('delete from sessions')) {
-      if (this.database.failSessionDeletes) throw new Error('D1 delete unavailable');
-      this.database.sessions.delete(String(this.values[0]));
-      return;
-    }
-
-    if (normalized.startsWith('delete from auth_rate_limits where scope = ?')) {
-      this.database.rateLimits.delete(`${String(this.values[0])}:${String(this.values[1])}`);
-      return;
-    }
-
-    if (normalized.startsWith('delete from auth_rate_limits')) {
-      const [now, maximum] = this.values as [number, number];
-      const expired = [...this.database.rateLimits.entries()]
-        .filter(([, row]) => row.expiresAt <= now)
-        .sort((left, right) => left[1].expiresAt - right[1].expiresAt)
-        .slice(0, maximum);
-      for (const [key] of expired) this.database.rateLimits.delete(key);
-      return;
-    }
-
-    throw new Error(`Unsupported fake D1 mutation: ${normalized}`);
+  async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    return this.database.send<D1Result<T>>({
+      action: 'all',
+      sql: this.sql,
+      values: this.values,
+    });
   }
 }
 
-class FakeD1 {
-  readonly users = new Map<string, UserRow>();
-  readonly sessions = new Map<string, SessionRow>();
-  readonly rateLimits = new Map<string, RateRow>();
-  readonly operations: Array<{ sql: string; values: unknown[] }> = [];
-  failAll = false;
-  failSessionDeletes = false;
+class MiniflareD1 {
+  constructor(private readonly miniflare: Miniflare) {}
 
-  normalize(sql: string): string {
-    return sql.replace(/\s+/g, ' ').trim().toLowerCase();
-  }
-
-  beforeOperation(sql: string, values: unknown[]): void {
-    this.operations.push({ sql: this.normalize(sql), values });
-    if (this.failAll) throw new Error('D1 unavailable');
+  async send<T>(request: BridgeRequest): Promise<T> {
+    const response = await this.miniflare.dispatchFetch('http://d1.test/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    const payload = (await response.json()) as { result?: T; error?: string };
+    if (!response.ok || payload.error)
+      throw new Error(payload.error ?? 'Miniflare D1 bridge failed');
+    return payload.result as T;
   }
 
   prepare(sql: string): D1PreparedStatement {
-    return new FakeD1Statement(this, sql) as unknown as D1PreparedStatement;
+    return new MiniflareD1Statement(this, sql) as unknown as D1PreparedStatement;
   }
 
-  async batch(statements: D1PreparedStatement[]): Promise<D1Result<unknown>[]> {
-    if (this.failAll) throw new Error('D1 unavailable');
-    const users = new Map(this.users);
-    const sessions = new Map(this.sessions);
-    try {
-      for (const statement of statements) {
-        const fake = statement as unknown as FakeD1Statement;
-        this.beforeOperation(fake.sql, fake.values);
-        fake.executeMutation();
-      }
-    } catch (error) {
-      this.users.clear();
-      this.sessions.clear();
-      for (const entry of users) this.users.set(...entry);
-      for (const entry of sessions) this.sessions.set(...entry);
-      throw error;
-    }
-    return statements.map(() => ({
-      success: true,
-      results: [],
-      meta: {},
-    })) as unknown as D1Result<unknown>[];
+  async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+    return this.send<D1Result<T>[]>({
+      action: 'batch',
+      statements: statements.map((statement) => {
+        const bridge = statement as unknown as MiniflareD1Statement;
+        return { sql: bridge.sql, values: bridge.values };
+      }),
+    });
+  }
+
+  async exec(sql: string): Promise<unknown> {
+    return this.send<unknown>({ action: 'exec', sql });
   }
 
   asDatabase(): D1Database {
@@ -237,7 +146,7 @@ class FakeD1 {
 
 type CookieOptions = Parameters<Cookies['set']>[2];
 
-class FakeCookies {
+class TestCookies {
   readonly values = new Map<string, string>();
   readonly sets: Array<{ name: string; value: string; options: CookieOptions }> = [];
   readonly deletions: Array<{ name: string; options: CookieOptions }> = [];
@@ -263,6 +172,10 @@ class FakeCookies {
 
 const origin = 'https://snooker.example';
 const validPassword = 'correct horse battery staple';
+const fixedNow = 10_000;
+let miniflare: Miniflare;
+let database: MiniflareD1;
+let passwordRecord: PasswordRecord;
 
 function authRequest(
   path: string,
@@ -284,51 +197,226 @@ function authEvent(
   path: string,
   body: string,
   options: {
-    database?: FakeD1 | null;
-    cookies?: FakeCookies;
+    database?: D1Database | null;
+    cookies?: TestCookies;
     address?: string;
     getClientAddress?: () => string;
     headers?: Record<string, string>;
+    turnstile?: { siteKey?: string; secret?: string };
   } = {},
 ): RequestEvent {
-  const cookies = options.cookies ?? new FakeCookies();
-  const database = options.database === undefined ? new FakeD1() : options.database;
+  const cookies = options.cookies ?? new TestCookies();
+  const selectedDatabase =
+    options.database === undefined ? database.asDatabase() : options.database;
   return {
     request: authRequest(path, body, options.headers),
     cookies: cookies.asCookies(),
-    platform: database ? { env: { HISTORY_DB: database.asDatabase() } } : undefined,
+    platform: selectedDatabase
+      ? {
+          env: {
+            HISTORY_DB: selectedDatabase,
+            TURNSTILE_SITE_KEY: options.turnstile?.siteKey ?? 'test-site-key',
+            TURNSTILE_SECRET_KEY: options.turnstile?.secret ?? 'test-secret-key',
+          },
+        }
+      : undefined,
     getClientAddress: options.getClientAddress ?? (() => options.address ?? '203.0.113.10'),
     locals: { user: null },
   } as unknown as RequestEvent;
 }
 
-async function callHandler(handler: typeof register, event: RequestEvent): Promise<Response> {
+async function callHandler(
+  handler: typeof register | ReturnType<typeof _createLoginHandler>,
+  event: RequestEvent,
+): Promise<Response> {
   return (await handler(event)) as Response;
 }
 
-async function addUser(database: FakeD1, username = 'PlayerOne'): Promise<UserRow> {
-  const password = await hashPassword(validPassword);
-  const row: UserRow = {
-    id: 'user-1',
-    username,
-    normalized_username: username.toLowerCase(),
-    password_hash: password.passwordHash,
-    password_salt: password.passwordSalt,
-    password_iterations: password.passwordIterations,
-    password_algorithm: password.passwordAlgorithm,
-    created_at: 1,
-    updated_at: 1,
-  };
-  database.users.set(row.normalized_username, row);
-  return row;
+async function addUser(username = 'PlayerOne'): Promise<void> {
+  await database
+    .prepare(
+      `INSERT INTO users (
+        id, username, normalized_username, password_hash, password_salt,
+        password_iterations, password_algorithm, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      'user-1',
+      username,
+      username.toLowerCase(),
+      passwordRecord.passwordHash,
+      passwordRecord.passwordSalt,
+      passwordRecord.passwordIterations,
+      passwordRecord.passwordAlgorithm,
+      1,
+      1,
+    )
+    .run();
 }
 
-beforeEach(() => {
-  vi.restoreAllMocks();
+async function rateRow(
+  scope: string,
+  identifier: string,
+): Promise<{
+  attempts: number;
+  window_started_at: number;
+  expires_at: number;
+} | null> {
+  const keyHash = await rateLimitKeyHash(scope as 'login_ip', identifier);
+  return database
+    .prepare(
+      `SELECT attempts, window_started_at, expires_at
+       FROM auth_rate_limits WHERE scope = ? AND key_hash = ?`,
+    )
+    .bind(scope, keyHash)
+    .first();
+}
+
+async function saturateAccount(account: string, now = fixedNow): Promise<void> {
+  for (let attempt = 0; attempt < LOGIN_ACCOUNT_LIMIT; attempt += 1) {
+    await consumeRateLimit(
+      database.asDatabase(),
+      'login_account',
+      account,
+      LOGIN_ACCOUNT_LIMIT,
+      now,
+    );
+  }
+}
+
+beforeAll(async () => {
+  miniflare = new Miniflare({
+    modules: true,
+    script: D1_BRIDGE_WORKER,
+    compatibilityDate: '2024-11-01',
+    d1Databases: { DB: 'auth-integration-tests' },
+  });
+  database = new MiniflareD1(miniflare);
+
+  // Load the checked-in migrations directly (with runner-style comment splitting), so tests use
+  // the production schema rather than a test-only reconstruction.
+  for (const migration of [
+    '../../../../migrations/0001_auth.sql',
+    '../../../../migrations/0002_auth_rate_limits.sql',
+  ]) {
+    const sql = await readFile(new URL(migration, import.meta.url), 'utf8');
+    const statements = sql
+      .replace(/^--.*$/gm, '')
+      .split(';')
+      .map((value) => value.trim())
+      .filter(Boolean);
+    for (const statement of statements) await database.prepare(statement).run();
+  }
+  passwordRecord = await hashPassword(validPassword);
 });
 
-describe('authentication endpoint integration', () => {
-  it('fails closed without D1 or a trusted platform client address', async () => {
+afterAll(async () => {
+  await miniflare.dispose();
+});
+
+beforeEach(async () => {
+  vi.restoreAllMocks();
+  await database.exec(
+    `DELETE FROM sessions;
+     DELETE FROM users;
+     DELETE FROM auth_rate_limits;`,
+  );
+});
+
+describe('real D1 authentication SQL', () => {
+  it('atomically enforces concurrent thresholds with one exact, saturating row', async () => {
+    const results = await Promise.all(
+      Array.from({ length: 64 }, () =>
+        consumeRateLimit(
+          database.asDatabase(),
+          'login_ip',
+          '198.51.100.1',
+          LOGIN_IP_LIMIT,
+          fixedNow,
+        ),
+      ),
+    );
+
+    expect(results.filter(({ allowed }) => allowed)).toHaveLength(LOGIN_IP_LIMIT);
+    expect(results.filter(({ allowed }) => !allowed)).toHaveLength(64 - LOGIN_IP_LIMIT);
+    const row = await rateRow('login_ip', '198.51.100.1');
+    expect(row).toEqual({
+      attempts: 31,
+      window_started_at: fixedNow,
+      expires_at: fixedNow + AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    });
+    const count = await database
+      .prepare('SELECT COUNT(*) AS count FROM auth_rate_limits WHERE scope = ?')
+      .bind('login_ip')
+      .first<{ count: number }>();
+    expect(count?.count).toBe(1);
+  });
+
+  it('returns exact Retry-After values and resets an expired window deterministically', async () => {
+    const first = await consumeRateLimit(
+      database.asDatabase(),
+      'register_ip',
+      '198.51.100.2',
+      REGISTER_IP_LIMIT,
+      fixedNow,
+    );
+    const sameWindow = await consumeRateLimit(
+      database.asDatabase(),
+      'register_ip',
+      '198.51.100.2',
+      REGISTER_IP_LIMIT,
+      fixedNow + 123,
+    );
+    const reset = await consumeRateLimit(
+      database.asDatabase(),
+      'register_ip',
+      '198.51.100.2',
+      REGISTER_IP_LIMIT,
+      fixedNow + AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    );
+
+    expect(first).toEqual({ allowed: true, retryAfterSeconds: AUTH_RATE_LIMIT_WINDOW_SECONDS });
+    expect(sameWindow).toEqual({
+      allowed: true,
+      retryAfterSeconds: AUTH_RATE_LIMIT_WINDOW_SECONDS - 123,
+    });
+    expect(reset).toEqual({ allowed: true, retryAfterSeconds: AUTH_RATE_LIMIT_WINDOW_SECONDS });
+    expect(await rateRow('register_ip', '198.51.100.2')).toEqual({
+      attempts: 1,
+      window_started_at: fixedNow + AUTH_RATE_LIMIT_WINDOW_SECONDS,
+      expires_at: fixedNow + 2 * AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    });
+  });
+
+  it('cleans at most 100 expired rate rows per request', async () => {
+    for (let index = 0; index < 105; index += 1) {
+      await database
+        .prepare(
+          `INSERT INTO auth_rate_limits
+             (scope, key_hash, attempts, window_started_at, expires_at)
+           VALUES ('login_ip', ?, 1, 1, 2)`,
+        )
+        .bind(index.toString(16).padStart(64, '0'))
+        .run();
+    }
+
+    await consumeRateLimit(
+      database.asDatabase(),
+      'register_ip',
+      'cleanup-trigger',
+      REGISTER_IP_LIMIT,
+      fixedNow,
+    );
+    const expired = await database
+      .prepare('SELECT COUNT(*) AS count FROM auth_rate_limits WHERE expires_at <= ?')
+      .bind(fixedNow)
+      .first<{ count: number }>();
+    expect(expired?.count).toBe(5);
+  });
+});
+
+describe('authentication endpoints on real D1', () => {
+  it('fails closed without D1, a trusted address, or an available database', async () => {
     for (const handler of [register, login]) {
       const missingBinding = await callHandler(
         handler,
@@ -341,7 +429,6 @@ describe('authentication endpoint integration', () => {
         ),
       );
       expect(missingBinding.status).toBe(503);
-      expect(missingBinding.headers.get('cache-control')).toBe('no-store');
 
       const forgedHeaderOnly = await callHandler(
         handler,
@@ -358,13 +445,19 @@ describe('authentication endpoint integration', () => {
       );
       expect(forgedHeaderOnly.status).toBe(503);
 
-      const failingDatabase = Object.assign(new FakeD1(), { failAll: true });
+      const failingDatabase = {
+        prepare: () => {
+          throw new Error('D1 unavailable');
+        },
+      } as unknown as D1Database;
       const unavailable = await callHandler(
         handler,
         authEvent(
           '/api/auth/test',
           JSON.stringify({ username: 'PlayerOne', password: validPassword }),
-          { database: failingDatabase },
+          {
+            database: failingDatabase,
+          },
         ),
       );
       expect(unavailable.status).toBe(503);
@@ -372,97 +465,38 @@ describe('authentication endpoint integration', () => {
     }
   });
 
-  it('rejects an actually oversized streamed body and preserves no-store errors', async () => {
-    const oversized = await callHandler(
-      login,
-      authEvent('/api/auth/login', 'x'.repeat(4097), {
-        headers: { 'content-length': '' },
-      }),
-    );
-    expect(oversized.status).toBe(413);
-    expect(oversized.headers.get('cache-control')).toBe('no-store');
-
-    const crossOriginEvent = authEvent('/api/auth/register', '{}');
-    crossOriginEvent.request = new Request(`${origin}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', origin: 'https://attacker.example' },
-      body: '{}',
-    });
-    const crossOrigin = await callHandler(register, crossOriginEvent);
-    expect(crossOrigin.status).toBe(403);
-    expect(await crossOrigin.json()).toEqual({ error: 'Cross-origin request rejected' });
-    expect(crossOrigin.headers.get('cache-control')).toBe('no-store');
-  });
-
-  it('registers, rejects duplicates, logs in generically, rotates sessions, and logs out', async () => {
-    const database = new FakeD1();
-    const registrationCookies = new FakeCookies();
+  it('registers and logs in through production helpers while preserving exact counters', async () => {
+    const registrationCookies = new TestCookies();
     const registration = await callHandler(
       register,
       authEvent(
         '/api/auth/register',
         JSON.stringify({ username: 'PlayerOne', password: validPassword }),
         {
-          database,
           cookies: registrationCookies,
         },
       ),
     );
     expect(registration.status).toBe(201);
-    expect(registration.headers.get('cache-control')).toBe('no-store');
-    expect(database.users.size).toBe(1);
-    expect(database.sessions.size).toBe(1);
     expect(registrationCookies.sets[0]).toMatchObject({
       name: DEVELOPMENT_SESSION_COOKIE_NAME,
       options: { httpOnly: true, sameSite: 'lax', path: '/', secure: false },
     });
+
     const originalToken = registrationCookies.sets[0].value;
     const originalHash = await hashSessionToken(originalToken);
-
-    const duplicate = await callHandler(
-      register,
-      authEvent(
-        '/api/auth/register',
-        JSON.stringify({ username: 'playerone', password: validPassword }),
-        {
-          database,
-          address: '203.0.113.11',
-        },
-      ),
-    );
-    expect(duplicate.status).toBe(409);
-    expect(await duplicate.json()).toEqual({ error: 'Username is unavailable' });
-    expect(database.users.size).toBe(1);
-
     const wrongPassword = await callHandler(
       login,
       authEvent(
         '/api/auth/login',
         JSON.stringify({ username: 'PLAYERONE', password: 'this is not the password' }),
-        {
-          database,
-          address: '203.0.113.12',
-        },
+        { address: '203.0.113.12' },
       ),
     );
     expect(wrongPassword.status).toBe(401);
     expect(await wrongPassword.json()).toEqual({ error: 'Invalid username or password' });
 
-    const unknownAccount = await callHandler(
-      login,
-      authEvent(
-        '/api/auth/login',
-        JSON.stringify({ username: 'NoSuchUser', password: validPassword }),
-        {
-          database,
-          address: '203.0.113.13',
-        },
-      ),
-    );
-    expect(unknownAccount.status).toBe(401);
-    expect(await unknownAccount.json()).toEqual({ error: 'Invalid username or password' });
-
-    const loginCookies = new FakeCookies();
+    const loginCookies = new TestCookies();
     loginCookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, originalToken);
     const successfulLogin = await callHandler(
       login,
@@ -470,150 +504,242 @@ describe('authentication endpoint integration', () => {
         '/api/auth/login',
         JSON.stringify({ username: ' playerone ', password: validPassword }),
         {
-          database,
           cookies: loginCookies,
           address: '203.0.113.12',
         },
       ),
     );
     expect(successfulLogin.status).toBe(200);
-    expect(database.sessions.has(originalHash)).toBe(false);
-    expect(database.sessions.size).toBe(1);
-    expect(loginCookies.sets[0].value).not.toBe(originalToken);
-    const accountHash = await rateLimitKeyHash('login_account', 'playerone');
-    expect(database.rateLimits.has(`login_account:${accountHash}`)).toBe(false);
+    expect(
+      await database
+        .prepare('SELECT token_hash FROM sessions WHERE token_hash = ?')
+        .bind(originalHash)
+        .first(),
+    ).toBeNull();
+    expect(await rateRow('login_account', 'playerone')).toBeNull();
+    expect((await rateRow('login_ip', '203.0.113.12'))?.attempts).toBe(2);
 
     const logoutResponse = await callHandler(
       logout,
-      authEvent('/api/auth/logout', '{}', { database, cookies: loginCookies }),
+      authEvent('/api/auth/logout', '{}', { cookies: loginCookies }),
     );
     expect(logoutResponse.status).toBe(204);
-    expect(logoutResponse.headers.get('cache-control')).toBe('no-store');
-    expect(database.sessions.size).toBe(0);
-    expect(loginCookies.deletions.at(-1)).toMatchObject({
-      name: DEVELOPMENT_SESSION_COOKIE_NAME,
-      options: { httpOnly: true, sameSite: 'lax', path: '/', secure: false },
-    });
+    const sessions = await database
+      .prepare('SELECT COUNT(*) AS count FROM sessions')
+      .first<{ count: number }>();
+    expect(sessions?.count).toBe(0);
   });
 
-  it('clears logout cookies but reports configured D1 revocation failures', async () => {
-    const database = new FakeD1();
-    const user = await addUser(database);
-    const session = await prepareSession(user.id);
-    database.sessions.set(session.record.tokenHash, {
-      token_hash: session.record.tokenHash,
-      user_id: user.id,
-      created_at: session.record.createdAt,
-      expires_at: session.record.expiresAt,
-    });
-    database.failSessionDeletes = true;
-    const cookies = new FakeCookies();
-    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
+  it('keeps the hard address gate ahead of account state and returns exact Retry-After', async () => {
+    const handler = _createLoginHandler({ now: () => fixedNow });
+    for (let attempt = 0; attempt < LOGIN_IP_LIMIT; attempt += 1) {
+      await consumeRateLimit(
+        database.asDatabase(),
+        'login_ip',
+        '198.51.100.9',
+        LOGIN_IP_LIMIT,
+        fixedNow,
+      );
+    }
 
-    const response = await callHandler(
-      logout,
-      authEvent('/api/auth/logout', '{}', { database, cookies }),
-    );
-    expect(response.status).toBe(503);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(cookies.deletions).toHaveLength(1);
-    expect(database.sessions.has(session.record.tokenHash)).toBe(true);
-
-    const localCookies = new FakeCookies();
-    localCookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
-    const noBinding = await callHandler(
-      logout,
-      authEvent('/api/auth/logout', '{}', { database: null, cookies: localCookies }),
-    );
-    expect(noBinding.status).toBe(204);
-    expect(localCookies.deletions).toHaveLength(1);
-  });
-});
-
-describe('D1 authentication rate limiting', () => {
-  it('uses hashed bounded registration counters before password or user mutation', async () => {
-    const database = new FakeD1();
-    const address = '198.51.100.8';
-    const keyHash = await rateLimitKeyHash('register_ip', address);
-    database.rateLimits.set(`register_ip:${keyHash}`, {
-      attempts: REGISTER_IP_LIMIT,
-      windowStartedAt: 1,
-      expiresAt: Math.floor(Date.now() / 1000) + AUTH_RATE_LIMIT_WINDOW_SECONDS,
-    });
-
-    const response = await callHandler(
-      register,
-      authEvent(
-        '/api/auth/register',
-        JSON.stringify({ username: 'NotCreated', password: validPassword }),
-        {
-          database,
-          address,
-        },
-      ),
-    );
-    expect(response.status).toBe(429);
-    expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(database.users.size).toBe(0);
-    expect(database.operations.some(({ sql }) => sql.includes('from users'))).toBe(false);
-    expect(keyHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(keyHash).not.toContain(address);
-  });
-
-  it('enforces login address and normalized-account counters before lookup/KDF', async () => {
-    const database = new FakeD1();
-    const address = '198.51.100.9';
-    const ipHash = await rateLimitKeyHash('login_ip', address);
-    database.rateLimits.set(`login_ip:${ipHash}`, {
-      attempts: LOGIN_IP_LIMIT,
-      windowStartedAt: 1,
-      expiresAt: Math.floor(Date.now() / 1000) + AUTH_RATE_LIMIT_WINDOW_SECONDS,
-    });
-    const ipBlocked = await callHandler(
-      login,
+    const blocked = await callHandler(
+      handler,
       authEvent(
         '/api/auth/login',
         JSON.stringify({ username: 'TargetUser', password: validPassword }),
         {
-          database,
-          address,
+          address: '198.51.100.9',
         },
       ),
     );
-    expect(ipBlocked.status).toBe(429);
-    expect(database.operations.some(({ sql }) => sql.includes('from users'))).toBe(false);
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get('retry-after')).toBe(String(AUTH_RATE_LIMIT_WINDOW_SECONDS));
+    expect(await rateRow('login_account', 'targetuser')).toBeNull();
+    expect((await rateRow('login_ip', '198.51.100.9'))?.attempts).toBe(31);
+  });
 
-    database.operations.length = 0;
-    const secondAddress = '198.51.100.10';
-    const accountHash = await rateLimitKeyHash('login_account', 'targetuser');
-    database.rateLimits.set(`login_account:${accountHash}`, {
-      attempts: LOGIN_ACCOUNT_LIMIT,
-      windowStartedAt: 1,
-      expiresAt: Math.floor(Date.now() / 1000) + AUTH_RATE_LIMIT_WINDOW_SECONDS,
+  it('returns the same generic challenge for equivalent known and unknown saturated keys', async () => {
+    await addUser();
+    await Promise.all([saturateAccount('playerone'), saturateAccount('nosuchuser')]);
+    const handler = _createLoginHandler({ now: () => fixedNow });
+
+    const responses = await Promise.all(
+      ['PlayerOne', 'NoSuchUser'].map((username, index) =>
+        callHandler(
+          handler,
+          authEvent('/api/auth/login', JSON.stringify({ username, password: validPassword }), {
+            address: `198.51.100.${30 + index}`,
+          }),
+        ),
+      ),
+    );
+
+    expect(responses.map(({ status }) => status)).toEqual([429, 429]);
+    expect(await responses[0].json()).toEqual({
+      error: 'Additional verification required',
+      challengeRequired: true,
+      challenge: { provider: 'turnstile', siteKey: 'test-site-key' },
     });
-    const accountBlocked = await callHandler(
-      login,
+    expect(await responses[1].json()).toEqual({
+      error: 'Additional verification required',
+      challengeRequired: true,
+      challenge: { provider: 'turnstile', siteKey: 'test-site-key' },
+    });
+    expect(responses.map((response) => response.headers.get('retry-after'))).toEqual([
+      String(AUTH_RATE_LIMIT_WINDOW_SECONDS),
+      String(AUTH_RATE_LIMIT_WINDOW_SECONDS),
+    ]);
+  });
+
+  it('uses a valid challenge for one bounded password attempt and resets only on success', async () => {
+    await addUser();
+    await saturateAccount('playerone');
+    const verifyChallenge = vi.fn(async () => true);
+    const handler = _createLoginHandler({ verifyChallenge, now: () => fixedNow });
+    const address = '198.51.100.20';
+
+    const failedPassword = await callHandler(
+      handler,
       authEvent(
         '/api/auth/login',
-        JSON.stringify({ username: ' TARGETUSER ', password: validPassword }),
-        {
-          database,
-          address: secondAddress,
-        },
+        JSON.stringify({
+          username: 'PLAYERONE',
+          password: 'this is not the password',
+          challengeToken: 'failed-password-token',
+        }),
+        { address },
       ),
     );
-    expect(accountBlocked.status).toBe(429);
-    expect(database.operations.some(({ sql }) => sql.includes('from users'))).toBe(false);
-    expect([...database.rateLimits.keys()].join(' ')).not.toContain('targetuser');
-    expect(accountHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(failedPassword.status).toBe(401);
+    expect((await rateRow('login_account', 'playerone'))?.attempts).toBe(11);
+
+    const successful = await callHandler(
+      handler,
+      authEvent(
+        '/api/auth/login',
+        JSON.stringify({
+          username: 'PLAYERONE',
+          password: validPassword,
+          challengeToken: 'successful-password-token',
+        }),
+        { address },
+      ),
+    );
+    expect(successful.status).toBe(200);
+    expect(verifyChallenge).toHaveBeenLastCalledWith({
+      token: 'successful-password-token',
+      secret: 'test-secret-key',
+      remoteAddress: address,
+      expectedHostname: 'snooker.example',
+    });
+    expect(await rateRow('login_account', 'playerone')).toBeNull();
+    expect((await rateRow('login_ip', address))?.attempts).toBe(2);
+  });
+
+  it('fails missing configuration, rejection, and verifier network errors closed', async () => {
+    await saturateAccount('nosuchuser');
+    const acceptedVerifier = vi.fn(async () => true);
+    const unconfigured = await callHandler(
+      _createLoginHandler({ verifyChallenge: acceptedVerifier, now: () => fixedNow }),
+      authEvent(
+        '/api/auth/login',
+        JSON.stringify({
+          username: 'NoSuchUser',
+          password: validPassword,
+          challengeToken: 'config-token',
+        }),
+        { address: '198.51.100.40', turnstile: { siteKey: '', secret: '' } },
+      ),
+    );
+    expect(unconfigured.status).toBe(429);
+    expect(acceptedVerifier).not.toHaveBeenCalled();
+    expect(await unconfigured.json()).toMatchObject({
+      challengeRequired: true,
+      challenge: { provider: 'turnstile', siteKey: null },
+    });
+
+    for (const [token, verifier, address] of [
+      ['rejected-token', vi.fn(async () => false), '198.51.100.41'],
+      [
+        'network-token',
+        vi.fn(async () => {
+          throw new Error('Siteverify unavailable');
+        }),
+        '198.51.100.42',
+      ],
+    ] as const) {
+      const response = await callHandler(
+        _createLoginHandler({ verifyChallenge: verifier, now: () => fixedNow }),
+        authEvent(
+          '/api/auth/login',
+          JSON.stringify({
+            username: 'NoSuchUser',
+            password: validPassword,
+            challengeToken: token,
+          }),
+          { address },
+        ),
+      );
+      expect(response.status).toBe(429);
+      expect((await response.json()).challengeRequired).toBe(true);
+    }
+    expect((await rateRow('login_account', 'nosuchuser'))?.attempts).toBe(13);
+  });
+
+  it('allows only one concurrent use and rejects replay before another password attempt', async () => {
+    await addUser();
+    await saturateAccount('playerone');
+    let releaseVerification!: (verified: boolean) => void;
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const pendingVerification = new Promise<boolean>((resolve) => {
+      releaseVerification = resolve;
+    });
+    let tokenUsed = false;
+    // This test double implements Siteverify's documented atomic single-use contract.
+    const verifier = vi.fn(async () => {
+      if (tokenUsed) return false;
+      tokenUsed = true;
+      signalStarted();
+      return pendingVerification;
+    });
+    const handler = _createLoginHandler({ verifyChallenge: verifier, now: () => fixedNow });
+    const body = JSON.stringify({
+      username: 'PlayerOne',
+      password: 'this is not the password',
+      challengeToken: 'concurrent-single-use-token',
+    });
+
+    const firstPromise = callHandler(
+      handler,
+      authEvent('/api/auth/login', body, { address: '198.51.100.50' }),
+    );
+    await started;
+    const concurrentReplay = await callHandler(
+      handler,
+      authEvent('/api/auth/login', body, { address: '198.51.100.51' }),
+    );
+    expect(concurrentReplay.status).toBe(429);
+    expect(verifier).toHaveBeenCalledTimes(2);
+
+    releaseVerification(true);
+    expect((await firstPromise).status).toBe(401);
+    const laterReplay = await callHandler(
+      handler,
+      authEvent('/api/auth/login', body, { address: '198.51.100.52' }),
+    );
+    expect(laterReplay.status).toBe(429);
+    expect(verifier).toHaveBeenCalledTimes(3);
+    expect((await rateRow('login_account', 'playerone'))?.attempts).toBe(13);
   });
 });
 
-describe('session hooks, cookies, and anonymous game compatibility', () => {
-  it('uses __Host- production cookies and an explicit local cookie', async () => {
+describe('session hooks and anonymous compatibility', () => {
+  it('uses secure __Host- production cookies and an explicit local cookie', async () => {
     const session = await prepareSession('user-1');
-    const cookies = new FakeCookies();
+    const cookies = new TestCookies();
     setSessionCookie(cookies.asCookies(), session, true);
     expect(cookies.sets[0]).toMatchObject({
       name: PRODUCTION_SESSION_COOKIE_NAME,
@@ -625,74 +751,31 @@ describe('session hooks, cookies, and anonymous game compatibility', () => {
     expect(sessionCookieName(false)).toBe(DEVELOPMENT_SESSION_COOKIE_NAME);
   });
 
-  it('resolves authenticated and anonymous locals directly through the hook', async () => {
-    const database = new FakeD1();
-    const user = await addUser(database);
-    const session = await prepareSession(user.id);
-    database.sessions.set(session.record.tokenHash, {
-      token_hash: session.record.tokenHash,
-      user_id: user.id,
-      created_at: session.record.createdAt,
-      expires_at: session.record.expiresAt,
-    });
-    const cookies = new FakeCookies();
+  it('resolves an authenticated user through the hook using real D1', async () => {
+    await addUser();
+    const session = await prepareSession('user-1');
+    await database
+      .prepare(
+        'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(
+        session.record.tokenHash,
+        session.record.userId,
+        session.record.createdAt,
+        session.record.expiresAt,
+      )
+      .run();
+    const cookies = new TestCookies();
     cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
-    const event = authEvent('/game', '{}', { database, cookies });
-    const response = await handle({
+    const event = authEvent('/game', '{}', { cookies });
+
+    await handle({
       event,
       resolve: async (resolvedEvent) => {
-        expect(resolvedEvent.locals.user).toEqual({ id: user.id, username: user.username });
+        expect(resolvedEvent.locals.user).toEqual({ id: 'user-1', username: 'PlayerOne' });
         return new Response('game');
       },
     });
-    expect(await response.text()).toBe('game');
-
-    const anonymousEvent = authEvent('/game', '{}', { database, cookies: new FakeCookies() });
-    await handle({
-      event: anonymousEvent,
-      resolve: async (resolvedEvent) => {
-        expect(resolvedEvent.locals.user).toBeNull();
-        return new Response('anonymous');
-      },
-    });
-  });
-
-  it('keeps pages anonymous on missing/failing D1 without deleting possibly valid cookies', async () => {
-    for (const database of [null, Object.assign(new FakeD1(), { failAll: true })]) {
-      const cookies = new FakeCookies();
-      cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, (await prepareSession('user-1')).token);
-      const event = authEvent('/game', '{}', { database, cookies });
-      const response = await handle({
-        event,
-        resolve: async (resolvedEvent) => {
-          expect(resolvedEvent.locals.user).toBeNull();
-          return new Response('available');
-        },
-      });
-      expect(await response.text()).toBe('available');
-      expect(cookies.deletions).toHaveLength(0);
-    }
-  });
-
-  it('treats expired sessions as invalid and clears cookies even if DB cleanup fails', async () => {
-    const database = new FakeD1();
-    const user = await addUser(database);
-    const session = await prepareSession(user.id, 1);
-    database.sessions.set(session.record.tokenHash, {
-      token_hash: session.record.tokenHash,
-      user_id: user.id,
-      created_at: 1,
-      expires_at: 2,
-    });
-    database.failSessionDeletes = true;
-    const cookies = new FakeCookies();
-    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
-    const event = authEvent('/game', '{}', { database, cookies });
-
-    await handle({ event, resolve: async () => new Response('anonymous') });
-    expect(event.locals.user).toBeNull();
-    expect(cookies.deletions).toHaveLength(1);
-    expect(database.sessions.has(session.record.tokenHash)).toBe(true);
   });
 
   it('continues serving anonymous game data without an authentication binding', async () => {

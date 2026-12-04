@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  isValidChallengeToken,
+  TURNSTILE_TOKEN_MAX_LENGTH,
+  verifyTurnstileChallenge,
+} from './challenge';
 import {
   constantTimeEqual,
   hashPassword,
@@ -10,6 +15,10 @@ import {
 import { hasExactKeys, isSameOriginRequest, readJsonObject } from './request';
 import { prepareSession, SESSION_TTL_SECONDS } from './sessions';
 import { validatePassword, validateUsername } from './validation';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('auth validation', () => {
   it('trims display usernames and normalizes case for uniqueness', () => {
@@ -53,6 +62,60 @@ describe('auth crypto', () => {
     expect(session.record.tokenHash).toBe(await hashSessionToken(session.token));
     expect(session.record.tokenHash).not.toContain(session.token);
     expect(session.record.expiresAt).toBe(1_000 + SESSION_TTL_SECONDS);
+  });
+});
+
+describe('Turnstile challenge verification', () => {
+  it('bounds challenge tokens and sends the trusted address only to Siteverify', async () => {
+    expect(isValidChallengeToken('token')).toBe(true);
+    expect(isValidChallengeToken(' token')).toBe(false);
+    expect(isValidChallengeToken('x'.repeat(TURNSTILE_TOKEN_MAX_LENGTH + 1))).toBe(false);
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: true, hostname: 'snooker.example' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await expect(
+      verifyTurnstileChallenge({
+        token: 'token',
+        secret: 'server-secret',
+        remoteAddress: '203.0.113.50',
+        expectedHostname: 'snooker.example',
+      }),
+    ).resolves.toBe(true);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+    const fields = new URLSearchParams(String(init?.body));
+    expect(fields.get('response')).toBe('token');
+    expect(fields.get('remoteip')).toBe('203.0.113.50');
+    expect(fields.get('secret')).toBe('server-secret');
+  });
+
+  it('fails closed on hostname mismatch and Siteverify network errors', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true, hostname: 'other.example' }), { status: 200 }),
+    );
+    await expect(
+      verifyTurnstileChallenge({
+        token: 'token-one',
+        secret: 'server-secret',
+        remoteAddress: '203.0.113.51',
+        expectedHostname: 'snooker.example',
+      }),
+    ).resolves.toBe(false);
+
+    vi.mocked(fetch).mockRejectedValueOnce(new Error('network unavailable'));
+    await expect(
+      verifyTurnstileChallenge({
+        token: 'token-two',
+        secret: 'server-secret',
+        remoteAddress: '203.0.113.51',
+        expectedHostname: 'snooker.example',
+      }),
+    ).resolves.toBe(false);
   });
 });
 
