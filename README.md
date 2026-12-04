@@ -16,6 +16,25 @@ Running the dev server:
 
 You can now visit [http://localhost:5173/](http://localhost:5173/), and you're off to the races! 🏇
 
+### Authentication data
+
+Terraform provisions the `snooker-history` D1 database and binds it to Pages as
+`HISTORY_DB`. After provisioning, apply the versioned schema from the repository root:
+
+```bash
+npx wrangler d1 migrations apply snooker-history --remote
+```
+
+No local Wrangler binding is committed because the database ID is created by Terraform;
+a static duplicate would drift from the Pages deployment. Consequently, the default
+adapter-based local server renders public pages anonymously and auth registration/login
+return `503` until a D1 platform binding is supplied. A missing or temporarily unavailable
+binding never prevents anonymous game pages from rendering.
+
+Passwords use a random 16-byte salt and PBKDF2-HMAC-SHA-256 with 600,000 iterations and
+a 256-bit derived key. Sessions use 256-bit random browser tokens; only SHA-256 token
+hashes are persisted.
+
 ## Hygiene 🚿
 
 Formatting with `prettier` and linting with `eslint`:

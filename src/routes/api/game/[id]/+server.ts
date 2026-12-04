@@ -19,7 +19,7 @@ export const GET: RequestHandler = async ({ params, platform }) => {
     throw error(500, 'KV binding not found');
   }
 
-  const game = await platform.env.GAME_STATES.get(params.id);
+  const game = await platform.env.GAME_STATES.get(params.id!);
   if (!game) {
     throw error(404, 'Game not found');
   }
