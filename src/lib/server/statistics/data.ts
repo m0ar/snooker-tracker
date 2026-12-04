@@ -42,24 +42,35 @@ const eligibleCompletedGame = `
 `;
 
 const careerSql = `
-  WITH subject(id) AS (VALUES (?))
+  WITH appearances AS (
+    SELECT
+      game.player_one_id AS user_id,
+      game.player_one_score AS score,
+      game.player_one_longest_pot_chain AS longest_pot_chain,
+      game.player_one_highest_break AS highest_break,
+      game.winner_id
+    FROM tracked_games AS game INDEXED BY tracked_games_player_one_history_idx
+    WHERE game.player_one_id = ?
+      AND (${eligibleCompletedGame})
+    UNION ALL
+    SELECT
+      game.player_two_id AS user_id,
+      game.player_two_score AS score,
+      game.player_two_longest_pot_chain AS longest_pot_chain,
+      game.player_two_highest_break AS highest_break,
+      game.winner_id
+    FROM tracked_games AS game INDEXED BY tracked_games_player_two_history_idx
+    WHERE game.player_two_id = ?
+      AND (${eligibleCompletedGame})
+  )
   SELECT
     COUNT(*) AS games_played,
-    COALESCE(SUM(CASE WHEN game.winner_id = subject.id THEN 1 ELSE 0 END), 0) AS wins,
-    COALESCE(SUM(CASE WHEN game.winner_id <> subject.id THEN 1 ELSE 0 END), 0) AS losses,
-    COALESCE(SUM(CASE
-      WHEN game.player_one_id = subject.id THEN game.player_one_score
-      ELSE game.player_two_score END), 0) AS cumulative_score,
-    COALESCE(MAX(CASE
-      WHEN game.player_one_id = subject.id THEN game.player_one_longest_pot_chain
-      ELSE game.player_two_longest_pot_chain END), 0) AS longest_pot_chain,
-    COALESCE(MAX(CASE
-      WHEN game.player_one_id = subject.id THEN game.player_one_highest_break
-      ELSE game.player_two_highest_break END), 0) AS highest_break
-  FROM tracked_games AS game
-  CROSS JOIN subject
-  WHERE (${eligibleCompletedGame})
-    AND (game.player_one_id = subject.id OR game.player_two_id = subject.id)
+    COALESCE(SUM(CASE WHEN winner_id = user_id THEN 1 ELSE 0 END), 0) AS wins,
+    COALESCE(SUM(CASE WHEN winner_id <> user_id THEN 1 ELSE 0 END), 0) AS losses,
+    COALESCE(SUM(score), 0) AS cumulative_score,
+    COALESCE(MAX(longest_pot_chain), 0) AS longest_pot_chain,
+    COALESCE(MAX(highest_break), 0) AS highest_break
+  FROM appearances
 `;
 
 const headToHeadSql = `
@@ -144,7 +155,7 @@ export async function getCareerStatistics(
   database: D1Database,
   user: SafeUser,
 ): Promise<PlayerStatistics> {
-  const row = await database.prepare(careerSql).bind(user.id).first<MetricsRow>();
+  const row = await database.prepare(careerSql).bind(user.id, user.id).first<MetricsRow>();
   if (!row) throw new Error('Statistics aggregate returned no row');
   return playerStatistics(user, metricsFromRow(row));
 }

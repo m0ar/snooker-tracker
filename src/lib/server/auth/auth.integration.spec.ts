@@ -18,6 +18,7 @@ import { load as loadLayout } from '../../../routes/+layout.server';
 import { _clearLocalGameStore, _putRawLocalGame, putStoredGame } from '../game/storage';
 import { replayGameEvents } from '$lib/state-utils';
 import { getTrackedGame } from '../game/data';
+import { getCareerStatistics } from '../statistics/data';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
@@ -1894,6 +1895,41 @@ describe('real D1 player statistics', () => {
     });
   });
 
+  it('uses the participant-leading history index in each career appearance branch', async () => {
+    await addUser('Alice', 'alice-id');
+    let careerQuery = '';
+    const tracedDatabase = {
+      prepare(sql: string): D1PreparedStatement {
+        if (sql.includes('WITH appearances AS')) careerQuery = sql;
+        return database.prepare(sql);
+      },
+    } as unknown as D1Database;
+
+    await getCareerStatistics(tracedDatabase, { id: 'alice-id', username: 'Alice' });
+    expect(careerQuery).not.toBe('');
+
+    const plan = await database
+      .prepare(`EXPLAIN QUERY PLAN ${careerQuery}`)
+      .bind('alice-id', 'alice-id')
+      .all<{ detail: string }>();
+    const gameAccesses = (plan.results ?? [])
+      .map(({ detail }) => detail)
+      .filter((detail) => /\b(?:SCAN|SEARCH) game\b/.test(detail));
+
+    expect(gameAccesses).toHaveLength(2);
+    expect(gameAccesses).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /SEARCH game USING (?:COVERING )?INDEX tracked_games_player_one_history_idx \(player_one_id=\? AND status=\?(?: AND [^)]+)?\)/,
+        ),
+        expect.stringMatching(
+          /SEARCH game USING (?:COVERING )?INDEX tracked_games_player_two_history_idx \(player_two_id=\? AND status=\?(?: AND [^)]+)?\)/,
+        ),
+      ]),
+    );
+    expect(gameAccesses.join('\n')).not.toContain('tracked_games_status_idx');
+  });
+
   it('returns explicit zero metrics for careers and pairs with no completed meetings', async () => {
     await addUser('NewPlayer', 'new-id');
     await addUser('OtherPlayer', 'other-id');
@@ -1981,6 +2017,26 @@ describe('real D1 player statistics', () => {
       (
         (await getStatistics(
           eventFor('/api/statistics?opponent=alice-id', { id: 'alice-id', username: 'Alice' }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics?opponent=bob-id&opponent=alice-id', {
+            id: 'alice-id',
+            username: 'Alice',
+          }),
+        )) as Response
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        (await getStatistics(
+          eventFor('/api/statistics?opponent=bob-id&unexpected=true', {
+            id: 'alice-id',
+            username: 'Alice',
+          }),
         )) as Response
       ).status,
     ).toBe(400);

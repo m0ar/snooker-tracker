@@ -7,6 +7,7 @@
     type MatchupStatisticsResponse,
     type PlayerStatistics,
   } from '$lib/statistics';
+  import { StatisticsRequestCoordinator } from '$lib/statistics-request';
   import StatisticsCard from './StatisticsCard.svelte';
 
   let career = $state<PlayerStatistics | null>(null);
@@ -20,6 +21,7 @@
   let comparison = $state<MatchupStatisticsResponse | null>(null);
   let comparisonState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
   let comparisonError = $state('');
+  const comparisonRequests = new StatisticsRequestCoordinator();
 
   async function loadCareer() {
     careerState = 'loading';
@@ -39,12 +41,14 @@
 
   onMount(() => {
     void loadCareer();
+    return () => comparisonRequests.destroy();
   });
 
   async function search(event: SubmitEvent) {
     event.preventDefault();
     const normalized = query.trim();
     searchError = '';
+    comparisonRequests.selectOpponent(null);
     selected = null;
     comparison = null;
     comparisonState = 'idle';
@@ -69,6 +73,7 @@
   }
 
   function chooseOpponent(user: PublicUser) {
+    comparisonRequests.selectOpponent(user.id);
     selected = user;
     comparison = null;
     comparisonState = 'idle';
@@ -79,25 +84,38 @@
     if (!selected) return;
     comparisonState = 'loading';
     comparisonError = '';
-    try {
-      const response = await fetch(`/api/statistics?opponent=${encodeURIComponent(selected.id)}`);
-      const payload = (await response.json().catch(() => null)) as MatchupStatisticsResponse | null;
-      if (!response.ok || !payload?.current || !payload.opponent || !payload.headToHead) {
-        throw new Error('comparison unavailable');
-      }
-      comparison = payload;
-      career = payload.current;
-      careerState = 'ready';
-      comparisonState = 'ready';
-    } catch {
-      comparison = null;
-      comparisonState = 'error';
-      comparisonError =
-        'This comparison is unavailable. Please try again or choose another player.';
-    }
+    await comparisonRequests.request(
+      async (opponentId, signal) => {
+        const response = await fetch(`/api/statistics?opponent=${encodeURIComponent(opponentId)}`, {
+          signal,
+        });
+        const payload = (await response
+          .json()
+          .catch(() => null)) as MatchupStatisticsResponse | null;
+        if (!response.ok || !payload?.current || !payload.opponent || !payload.headToHead) {
+          throw new Error('comparison unavailable');
+        }
+        return payload;
+      },
+      {
+        success: (payload) => {
+          comparison = payload;
+          career = payload.current;
+          careerState = 'ready';
+          comparisonState = 'ready';
+        },
+        error: () => {
+          comparison = null;
+          comparisonState = 'error';
+          comparisonError =
+            'This comparison is unavailable. Please try again or choose another player.';
+        },
+      },
+    );
   }
 
   function changeOpponent() {
+    comparisonRequests.selectOpponent(null);
     selected = null;
     comparison = null;
     comparisonState = 'idle';
