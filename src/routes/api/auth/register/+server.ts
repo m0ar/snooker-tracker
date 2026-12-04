@@ -5,20 +5,33 @@ import {
   findUserByNormalizedUsername,
   isDuplicateUsernameError,
 } from '$lib/server/auth/data';
+import {
+  consumeRateLimit,
+  getTrustedClientAddress,
+  REGISTER_IP_LIMIT,
+} from '$lib/server/auth/rate-limit';
 import { hasExactKeys, isSameOriginRequest, readJsonObject } from '$lib/server/auth/request';
 import {
   hashPresentedSessionToken,
   prepareSession,
-  SESSION_COOKIE_NAME,
+  sessionCookieName,
   setSessionCookie,
 } from '$lib/server/auth/sessions';
 import type { NewUserRecord } from '$lib/server/auth/types';
-import { json, type RequestHandler } from '@sveltejs/kit';
 import { validatePassword, validateUsername } from '$lib/server/auth/validation';
+import { json, type RequestHandler } from '@sveltejs/kit';
 
 const headers = { 'cache-control': 'no-store' };
+const rateLimited = (retryAfterSeconds: number) =>
+  json(
+    { error: 'Too many registration attempts' },
+    {
+      status: 429,
+      headers: { ...headers, 'retry-after': String(retryAfterSeconds) },
+    },
+  );
 
-export const POST: RequestHandler = async ({ request, platform, cookies }) => {
+export const POST: RequestHandler = async ({ request, platform, cookies, getClientAddress }) => {
   if (!isSameOriginRequest(request)) {
     return json({ error: 'Cross-origin request rejected' }, { status: 403, headers });
   }
@@ -38,11 +51,16 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
   if (!password.valid) return json({ error: password.message }, { status: 400, headers });
 
   const database = platform?.env?.HISTORY_DB;
-  if (!database) {
+  const clientAddress = getTrustedClientAddress(getClientAddress);
+  if (!database || !clientAddress) {
     return json({ error: 'Authentication service unavailable' }, { status: 503, headers });
   }
 
   try {
+    // Consume the atomic D1 counter before user lookup, PBKDF2, or user/session mutation.
+    const limit = await consumeRateLimit(database, 'register_ip', clientAddress, REGISTER_IP_LIMIT);
+    if (!limit.allowed) return rateLimited(limit.retryAfterSeconds);
+
     if (await findUserByNormalizedUsername(database, username.value.normalizedUsername)) {
       return json({ error: 'Username is unavailable' }, { status: 409, headers });
     }
@@ -55,13 +73,14 @@ export const POST: RequestHandler = async ({ request, platform, cookies }) => {
       createdAt: nowSeconds,
       updatedAt: nowSeconds,
     };
+    const production = !dev;
     const [passwordRecord, session, previousTokenHash] = await Promise.all([
       hashPassword(password.value),
       prepareSession(user.id, nowSeconds),
-      hashPresentedSessionToken(cookies.get(SESSION_COOKIE_NAME)),
+      hashPresentedSessionToken(cookies.get(sessionCookieName(production))),
     ]);
     await createUserWithSession(database, user, passwordRecord, session.record, previousTokenHash);
-    setSessionCookie(cookies, session, !dev);
+    setSessionCookie(cookies, session, production);
 
     return json({ user: { id: user.id, username: user.username } }, { status: 201, headers });
   } catch (error) {

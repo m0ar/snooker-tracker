@@ -33,7 +33,23 @@ binding never prevents anonymous game pages from rendering.
 
 Passwords use a random 16-byte salt and PBKDF2-HMAC-SHA-256 with 600,000 iterations and
 a 256-bit derived key. Sessions use 256-bit random browser tokens; only SHA-256 token
-hashes are persisted.
+hashes are persisted. Production uses a Secure `__Host-snooker_session` cookie (with no
+Domain and `Path=/`); local HTTP development uses the explicit `snooker_session_dev`
+cookie instead.
+
+Authentication throttling is enforced in D1 before password derivation or user mutation.
+Registration permits 5 attempts per client address per 15 minutes. Login permits 30
+attempts per client address and 10 per normalized account key per 15 minutes. A successful
+login clears that account counter but not its client-address counter. Client addresses come
+only from SvelteKit's trusted platform `getClientAddress()` implementation, not request
+headers read by application code. Rate-limit keys are SHA-256 digests, counters saturate at
+31, expired rows are removed in bounded batches of 100, and each key occupies at most one
+row. Apply migration `0002_auth_rate_limits.sql` before deploying these handlers.
+
+D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
+domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview
+hostnames. Operators may add WAF protections as defense in depth, but must retain D1
+throttling so custom-domain, Pages, and preview traffic share the same enforcement.
 
 ## Hygiene 🚿
 

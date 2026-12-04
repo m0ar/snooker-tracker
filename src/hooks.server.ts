@@ -1,10 +1,10 @@
 import { dev } from '$app/environment';
-import { clearSessionCookie, resolveSession, SESSION_COOKIE_NAME } from '$lib/server/auth/sessions';
+import { clearSessionCookie, resolveSession, sessionCookieName } from '$lib/server/auth/sessions';
 import type { Handle } from '@sveltejs/kit';
 
 export const handle: Handle = async ({ event, resolve }) => {
   event.locals.user = null;
-  const token = event.cookies.get(SESSION_COOKIE_NAME);
+  const token = event.cookies.get(sessionCookieName(!dev));
   const database = event.platform?.env?.HISTORY_DB;
 
   // Local adapter rendering and tests do not have Cloudflare bindings. In that

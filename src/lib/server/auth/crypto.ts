@@ -112,7 +112,11 @@ export function createSessionToken(): string {
   return bytesToBase64Url(randomBytes(SESSION_TOKEN_BYTES));
 }
 
-export async function hashSessionToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(token));
+export async function hashIdentifier(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
   return bytesToHex(new Uint8Array(digest));
+}
+
+export async function hashSessionToken(token: string): Promise<string> {
+  return hashIdentifier(token);
 }

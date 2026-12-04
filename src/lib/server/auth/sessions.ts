@@ -4,9 +4,14 @@ import { createSessionToken, hashSessionToken } from './crypto';
 import { deleteSessionByHash, findUserBySessionHash, replaceSession } from './data';
 import type { NewSessionRecord, SafeUser } from './types';
 
-export const SESSION_COOKIE_NAME = 'snooker_session';
+export const PRODUCTION_SESSION_COOKIE_NAME = '__Host-snooker_session';
+export const DEVELOPMENT_SESSION_COOKIE_NAME = 'snooker_session_dev';
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
 const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+export function sessionCookieName(production: boolean): string {
+  return production ? PRODUCTION_SESSION_COOKIE_NAME : DEVELOPMENT_SESSION_COOKIE_NAME;
+}
 
 export interface PreparedSession {
   token: string;
@@ -56,8 +61,15 @@ export async function resolveSession(
   if (!tokenHash) return null;
 
   const result = await findUserBySessionHash(database, tokenHash);
-  if (!result || result.expiresAt <= nowSeconds) {
-    await deleteSessionByHash(database, tokenHash);
+  if (!result) return null;
+  if (result.expiresAt <= nowSeconds) {
+    // Expiration is authoritative even when best-effort physical cleanup is unavailable.
+    // The hook can therefore clear the browser credential rather than preserving it.
+    try {
+      await deleteSessionByHash(database, tokenHash);
+    } catch {
+      console.warn('Expired authentication session cleanup is temporarily unavailable');
+    }
     return null;
   }
 
@@ -75,24 +87,24 @@ export async function revokeSession(
 export function setSessionCookie(
   cookies: Cookies,
   session: PreparedSession,
-  secure: boolean,
+  production: boolean,
 ): void {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const maxAge = Math.max(0, Math.min(SESSION_TTL_SECONDS, session.record.expiresAt - nowSeconds));
-  cookies.set(SESSION_COOKIE_NAME, session.token, {
+  cookies.set(sessionCookieName(production), session.token, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: production,
     maxAge,
   });
 }
 
-export function clearSessionCookie(cookies: Cookies, secure: boolean): void {
-  cookies.delete(SESSION_COOKIE_NAME, {
+export function clearSessionCookie(cookies: Cookies, production: boolean): void {
+  cookies.delete(sessionCookieName(production), {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: production,
   });
 }
