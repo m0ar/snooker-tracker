@@ -1,6 +1,6 @@
 import { createInitialState, modLogCtx, type Store } from './snooker-store';
 import { colors } from './types';
-import type { Player, ColorName, Color, GameState, GameEvent } from './types';
+import type { Player, ColorName, Color, GameState, GameEvent, PlayerNames } from './types';
 import { exhaustiveAssert } from './util';
 
 export const getColors = (): [ColorName, Color][] =>
@@ -207,18 +207,19 @@ export const updateStateWithPot = (
   return newState;
 };
 
-export const formatEvent = (event: GameEvent): string => {
+export const formatEvent = (event: GameEvent, playerNames?: PlayerNames): string => {
+  const playerName = playerNames?.[event.player] ?? `Player ${event.player + 1}`;
   switch (event.type) {
     case 'POT':
-      return `Player ${event.player + 1} pots ${event.color}`;
+      return `${playerName} pots ${event.color}`;
     case 'MISS':
-      return `Player ${event.player + 1} misses`;
+      return `${playerName} misses`;
     case 'FOUL':
-      return `Player ${event.player + 1} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
+      return `${playerName} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
     case 'RESPOT_TOSS_WINNER':
-      return `Player ${event.player + 1} wins respot toss`;
+      return `${playerName} wins respot toss`;
     case 'RESPOT_CHOICE':
-      return `Player ${event.player + 1} chooses to go ${event.goFirst ? 'first' : 'second'}`;
+      return `${playerName} chooses to go ${event.goFirst ? 'first' : 'second'}`;
     default:
       return exhaustiveAssert(event);
   }

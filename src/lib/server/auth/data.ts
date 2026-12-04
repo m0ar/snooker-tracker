@@ -88,6 +88,36 @@ export async function findUserByNormalizedUsername(
   };
 }
 
+export async function findSafeUserById(
+  database: D1Database,
+  userId: string,
+): Promise<SafeUser | null> {
+  const row = await database
+    .prepare('SELECT id, username FROM users WHERE id = ?')
+    .bind(userId)
+    .first<SafeUser>();
+  return row ? { id: row.id, username: row.username } : null;
+}
+
+export async function searchSafeUsers(
+  database: D1Database,
+  normalizedPrefix: string,
+  excludedUserId: string,
+  limit: number,
+): Promise<SafeUser[]> {
+  const result = await database
+    .prepare(
+      `SELECT id, username
+       FROM users
+       WHERE id <> ? AND normalized_username >= ? AND normalized_username < ?
+       ORDER BY normalized_username
+       LIMIT ?`,
+    )
+    .bind(excludedUserId, normalizedPrefix, `${normalizedPrefix}\uffff`, limit)
+    .all<SafeUser>();
+  return (result.results ?? []).map((row) => ({ id: row.id, username: row.username }));
+}
+
 export async function createUserWithSession(
   database: D1Database,
   user: NewUserRecord,

@@ -11,6 +11,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { handle } from '../../../hooks.server';
 import { POST as saveGame } from '../../../routes/api/game/[id]/+server';
 import { GET as getGame } from '../../../routes/api/game/[id]/+server';
+import { POST as createTrackedGame } from '../../../routes/api/game/+server';
+import { GET as searchUsers } from '../../../routes/api/users/search/+server';
+import { load as loadLayout } from '../../../routes/+layout.server';
+import { _clearLocalGameStore } from '../game/storage';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
@@ -261,7 +265,7 @@ async function callHandler(
   return (await handler(event)) as Response;
 }
 
-async function addUser(username = 'PlayerOne'): Promise<void> {
+async function addUser(username = 'PlayerOne', id = 'user-1'): Promise<void> {
   await database
     .prepare(
       `INSERT INTO users (
@@ -270,7 +274,7 @@ async function addUser(username = 'PlayerOne'): Promise<void> {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
-      'user-1',
+      id,
       username,
       username.toLowerCase(),
       passwordRecord.passwordHash,
@@ -345,6 +349,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   vi.restoreAllMocks();
+  _clearLocalGameStore();
   await database.exec(
     `DELETE FROM sessions;
      DELETE FROM users;
@@ -921,7 +926,7 @@ describe('session hooks and anonymous compatibility', () => {
   });
 
   it('continues serving anonymous game data without an authentication binding', async () => {
-    const game = { gameId: 'friendly-game', players: [] };
+    const game = { gameId: 'friendly-game', events: [] };
     const gameStates = {
       get: vi.fn(async () => null),
       put: vi.fn(async () => undefined),
@@ -932,6 +937,8 @@ describe('session hooks and anonymous compatibility', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(game),
       }),
+      params: { id: 'friendly-game' },
+      locals: { user: null },
       platform: { env: { GAME_STATES: gameStates } },
     } as unknown as RequestEvent)) as Response;
     expect(saved.status).toBe(200);
@@ -942,5 +949,170 @@ describe('session hooks and anonymous compatibility', () => {
     } as unknown as RequestEvent)) as Response;
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(game);
+  });
+});
+
+describe('safe user discovery and tracked games', () => {
+  it('exposes only the safe layout DTO and prevents shared caching', async () => {
+    const setHeaders = vi.fn();
+    const result = await loadLayout({
+      locals: {
+        user: {
+          id: 'user-1',
+          username: 'PlayerOne',
+          passwordHash: 'must-not-leak',
+        },
+      },
+      setHeaders,
+    } as never);
+
+    expect(result).toEqual({ user: { id: 'user-1', username: 'PlayerOne' } });
+    expect(setHeaders).toHaveBeenCalledWith({
+      'cache-control': 'private, no-store',
+      vary: 'Cookie',
+    });
+  });
+
+  it('requires authentication and bounds username prefix results to safe fields', async () => {
+    await addUser('PlayerOne', 'self');
+    for (let index = 0; index < 12; index += 1) {
+      await addUser(`Playmate${String(index).padStart(2, '0')}`, `other-${index}`);
+    }
+
+    const anonymous = (await searchUsers({
+      url: new URL(`${origin}/api/users/search?q=Pl`),
+      locals: { user: null },
+    } as unknown as RequestEvent)) as Response;
+    expect(anonymous.status).toBe(401);
+
+    const short = (await searchUsers({
+      url: new URL(`${origin}/api/users/search?q=P`),
+      locals: { user: { id: 'self', username: 'PlayerOne' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(short.status).toBe(400);
+
+    const response = (await searchUsers({
+      url: new URL(`${origin}/api/users/search?q=play`),
+      locals: { user: { id: 'self', username: 'PlayerOne' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const payload = (await response.json()) as { users: Array<Record<string, unknown>> };
+    expect(payload.users).toHaveLength(10);
+    expect(payload.users.every((user) => user.id !== 'self')).toBe(true);
+    expect(
+      payload.users.every((user) => Object.keys(user).sort().join(',') === 'id,username'),
+    ).toBe(true);
+  });
+
+  it('creates a server-identified game and shares development storage across endpoints', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const response = (await createTrackedGame({
+      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(response.status).toBe(201);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const { gameId } = (await response.json()) as { gameId: string };
+
+    const loaded = (await getGame({
+      params: { id: gameId },
+      platform: { env: {} },
+    } as unknown as RequestEvent)) as Response;
+    expect(loaded.status).toBe(200);
+    expect(await loaded.json()).toEqual({
+      gameId,
+      events: [],
+      creatorId: 'creator-id',
+      participants: [
+        { userId: 'creator-id', username: 'Creator' },
+        { userId: 'opponent-id', username: 'Opponent' },
+      ],
+    });
+  });
+
+  it('allows only the creator to score and keeps tracked identity immutable', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const created = (await createTrackedGame({
+      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    const { gameId } = (await created.json()) as { gameId: string };
+    const game = {
+      gameId,
+      creatorId: 'creator-id',
+      participants: [
+        { userId: 'creator-id', username: 'Creator' },
+        { userId: 'opponent-id', username: 'Opponent' },
+      ],
+      events: [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
+    };
+    const updateEvent = (userId: string, body: unknown) =>
+      ({
+        request: new Request(`${origin}/api/game/${gameId}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin },
+          body: JSON.stringify(body),
+        }),
+        params: { id: gameId },
+        locals: { user: { id: userId, username: 'Any' } },
+        platform: { env: {} },
+      }) as unknown as RequestEvent;
+
+    const forbidden = (await saveGame(updateEvent('opponent-id', game))) as Response;
+    expect(forbidden.status).toBe(403);
+    const altered = structuredClone(game);
+    altered.participants[1].username = 'Forged';
+    const immutable = (await saveGame(updateEvent('creator-id', altered))) as Response;
+    expect(immutable.status).toBe(409);
+    const saved = (await saveGame(updateEvent('creator-id', game))) as Response;
+    expect(saved.status).toBe(200);
+
+    const loaded = (await getGame({
+      params: { id: gameId },
+      platform: { env: {} },
+    } as unknown as RequestEvent)) as Response;
+    expect((await loaded.json()).events).toHaveLength(1);
+  });
+
+  it('keeps legacy updates anonymous but rejects conversion to tracked identity', async () => {
+    const legacy = { gameId: 'legacy-frame', events: [] };
+    const requestFor = (body: unknown) =>
+      ({
+        request: new Request(`${origin}/api/game/legacy-frame`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        params: { id: 'legacy-frame' },
+        locals: { user: null },
+        platform: { env: {} },
+      }) as unknown as RequestEvent;
+    expect(((await saveGame(requestFor(legacy))) as Response).status).toBe(200);
+    expect(
+      (
+        (await saveGame(
+          requestFor({
+            ...legacy,
+            creatorId: 'forged',
+            participants: [
+              { userId: 'forged', username: 'Forged' },
+              { userId: 'victim', username: 'Victim' },
+            ],
+          }),
+        )) as Response
+      ).status,
+    ).toBe(409);
+    const loaded = (await getGame({
+      params: { id: 'legacy-frame' },
+      platform: { env: {} },
+    } as unknown as RequestEvent)) as Response;
+    expect(await loaded.json()).toEqual(legacy);
   });
 });

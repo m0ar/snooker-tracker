@@ -68,7 +68,26 @@ future preview hostname explicitly before enabling previews). Configure the two 
 the Pages **production** environment in the Cloudflare dashboard; keep the secret encrypted.
 Missing, invalid, or unavailable Turnstile configuration never bypasses throttling: saturated
 logins continue to receive the generic challenge-required response and no password KDF runs.
-The site key is intentionally public; the secret is used only by the server-side binding.
+The site key is intentionally public; the secret is used only by the server-side binding. The
+login UI loads Turnstile only after the server requests it; missing configuration or a failed
+widget is shown as unavailable and never bypasses the saturated-account gate.
+
+### Registered-player games
+
+Authenticated users can search registered usernames by a prefix of 2–32 username characters.
+Search requires a session, excludes the caller, returns at most 10 `{ id, username }` records,
+and is never shared-cacheable. A selected opponent ID is resolved again in D1 when the server
+creates a game; the browser cannot supply participant names or creator identity.
+
+Server-created tracked game documents add `creatorId` and two immutable participant snapshots
+(`userId` and `username`) to the existing KV document. Only the creator may write scoring events;
+the other participant and anonymous visitors have read-only access. Starting another frame for
+the pair calls the authenticated creation endpoint and receives a fresh server-generated ID.
+Legacy documents without participant metadata still load and retain anonymous update behavior,
+but cannot be converted into tracked games, so they remain ineligible for future registered-user
+history. Event logs are structurally validated, sequential, limited to 1,000 events, and request
+bodies are limited to 256 KiB. No completed-game/history rows are persisted yet, and this feature
+requires no new D1 migration beyond the authentication schema.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview

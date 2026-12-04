@@ -8,7 +8,7 @@ import {
   addEndGameStatsToState,
 } from './state-utils';
 import { writeRemoteState } from './api';
-import { pushState } from '$app/navigation';
+import { goto, pushState } from '$app/navigation';
 
 export const modLogCtx = {
   module: 'snooker-store',
@@ -24,7 +24,7 @@ export interface SnookerStore extends Writable<Store> {
   handleFoul: (points: FoulPoints, lostCurrentBall: boolean, retakeShot: boolean) => void;
   tossForRespot: () => void;
   chooseRespotTurn: (goesFirst: boolean) => void;
-  resetGame: () => void;
+  resetGame: () => Promise<void>;
   getState: () => Store;
   undoLastEvent: () => void;
 }
@@ -41,9 +41,27 @@ export const createInitialState = (): GameState => ({
   isOver: false,
 });
 
+export interface SnookerStoreOptions {
+  canPersist?: boolean;
+  createTrackedGame?: (opponentId: string) => Promise<string>;
+  navigate?: (path: string) => Promise<void>;
+}
+
+async function requestTrackedGame(opponentId: string): Promise<string> {
+  const response = await fetch('/api/game', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ opponentId }),
+  });
+  const payload = (await response.json().catch(() => null)) as { gameId?: string } | null;
+  if (!response.ok || !payload?.gameId) throw new Error('Tracked game creation failed');
+  return payload.gameId;
+}
+
 export const createSnookerStore = (
   persistedGame?: PersistedGame,
   stateOverride?: GameState,
+  options: SnookerStoreOptions = {},
 ): SnookerStore => {
   const initial = persistedGame || {
     gameId: createLongNameId(),
@@ -65,26 +83,32 @@ export const createSnookerStore = (
     }
   }
 
-  const { subscribe, set, update } = writable({
+  const { subscribe, set, update } = writable<Store>({
     ...initial,
     currentState,
   });
 
   let currentStore: Store;
 
-  let saveTimeout: NodeJS.Timeout;
+  let saveTimeout: ReturnType<typeof setTimeout>;
+  let initialized = false;
+  const canPersist = options.canPersist ?? true;
   subscribe((store) => {
     currentStore = store;
-    console.log('Current store:', JSON.stringify(currentStore, undefined, 2));
+    const shouldSave = initialized || !persistedGame;
+    initialized = true;
+    if (!canPersist || !shouldSave) return;
     clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(
-      () =>
-        writeRemoteState({
-          gameId: store.gameId,
-          events: store.events,
-        }),
-      1_000,
-    );
+    saveTimeout = setTimeout(() => {
+      const persisted: PersistedGame = {
+        gameId: store.gameId,
+        events: store.events,
+        ...(store.creatorId && store.participants
+          ? { creatorId: store.creatorId, participants: store.participants }
+          : {}),
+      };
+      void writeRemoteState(persisted);
+    }, 1_000);
   });
 
   const appendEvent = (store: Store, event: Omit<GameEvent, 'timestamp' | 'sequenceNumber'>) => {
@@ -180,8 +204,20 @@ export const createSnookerStore = (
       });
     },
 
-    resetGame: () => {
-      const newStore = {
+    resetGame: async () => {
+      if (currentStore.creatorId && currentStore.participants) {
+        const opponent = currentStore.participants.find(
+          (participant) => participant.userId !== currentStore.creatorId,
+        );
+        if (!opponent) throw new Error('Tracked opponent is unavailable');
+        const gameId = await (options.createTrackedGame ?? requestTrackedGame)(opponent.userId);
+        await (options.navigate ?? (async (path) => void (await goto(path))))(
+          `/game/${encodeURIComponent(gameId)}`,
+        );
+        return;
+      }
+
+      const newStore: Store = {
         gameId: createLongNameId(),
         events: [],
         currentState: createInitialState(),

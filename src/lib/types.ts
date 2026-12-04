@@ -14,10 +14,27 @@ export interface GameState {
   highestBreaks?: [number, number];
 }
 
+export interface GameParticipant {
+  /** Stable D1 identity. Never accepted from the browser when a tracked game is created. */
+  userId: string;
+  /** Display-name snapshot used for this game's labels. */
+  username: string;
+}
+
 export interface PersistedGame {
   gameId: string;
   events: GameEvent[];
-  // Could add metadata like startTime, players, etc
+  /** Present together only for server-created, registered-player games. */
+  creatorId?: string;
+  participants?: [GameParticipant, GameParticipant];
+}
+
+export type PlayerNames = [string, string];
+
+export function playerNamesForGame(game?: Pick<PersistedGame, 'participants'>): PlayerNames {
+  return game?.participants
+    ? [game.participants[0].username, game.participants[1].username]
+    : ['Player 1', 'Player 2'];
 }
 
 export type GameEvent = {
