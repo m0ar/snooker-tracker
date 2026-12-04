@@ -1,7 +1,25 @@
-import { createInitialState, modLogCtx, type Store } from './snooker-store';
 import { colors } from './types';
 import type { Player, ColorName, Color, GameState, GameEvent, PlayerNames } from './types';
 import { exhaustiveAssert } from './util';
+
+const modLogCtx = { module: 'state-utils' };
+
+export type StoreState = {
+  currentState: GameState;
+  events: GameEvent[];
+};
+
+export const createInitialState = (): GameState => ({
+  currentPlayer: 0,
+  scores: [0, 0],
+  onRed: true,
+  redsRemaining: 15,
+  colorsRemaining: 6,
+  currentBreak: 0,
+  isFreeBall: false,
+  isRespot: false,
+  isOver: false,
+});
 
 export const getColors = (): [ColorName, Color][] =>
   Object.entries(colors).slice(1) as [ColorName, Color][];
@@ -61,7 +79,7 @@ export const updateStateWithEvent = (
     case 'RESPOT_CHOICE':
       return {
         ...state,
-        isRespot: true,
+        isRespot: false,
         currentPlayer: event.goFirst ? event.player : togglePlayer(event.player),
         respotChoice: undefined,
       } satisfies GameState;
@@ -69,23 +87,84 @@ export const updateStateWithEvent = (
 };
 
 export const togglePlayer = (current: Player): Player => (current === 0 ? 1 : 0);
-export const validatePot = (state: GameState, color: ColorName): boolean => {
+
+export type ReplayResult =
+  | { ok: true; state: GameState }
+  | { ok: false; eventIndex: number; reason: string };
+
+/**
+ * Replays an already structurally validated log while enforcing the snooker state machine.
+ * This module has no browser or Svelte imports so the server can derive authoritative state.
+ */
+export function replayGameEvents(events: GameEvent[]): ReplayResult {
+  let state = createInitialState();
+  let respotPhase: 'play' | 'toss' | 'choice' = 'play';
+  let previousTimestamp = -1;
+
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    const reject = (reason: string): ReplayResult => ({ ok: false, eventIndex: index, reason });
+
+    if (event.sequenceNumber !== index) return reject('event sequence is not contiguous');
+    if (event.timestamp < previousTimestamp) return reject('event timestamps are not ordered');
+    previousTimestamp = event.timestamp;
+    if (state.isOver) return reject('events cannot follow completion');
+
+    if (event.type === 'RESPOT_TOSS_WINNER') {
+      if (!state.isRespot || respotPhase !== 'toss') return reject('respot toss is out of order');
+      state = updateStateWithEvent(event, state);
+      respotPhase = 'choice';
+      continue;
+    }
+
+    if (event.type === 'RESPOT_CHOICE') {
+      if (
+        !state.isRespot ||
+        respotPhase !== 'choice' ||
+        state.respotChoice === undefined ||
+        event.player !== state.respotChoice
+      ) {
+        return reject('respot choice is out of order or has the wrong actor');
+      }
+      state = updateStateWithEvent(event, state);
+      respotPhase = 'play';
+      continue;
+    }
+
+    if (respotPhase !== 'play') return reject('respot toss and choice must complete first');
+    if (event.player !== state.currentPlayer) return reject('event player is not the legal actor');
+    if (event.type === 'POT' && !validatePot(state, event.color, false)) {
+      return reject('ball cannot legally be potted in this table phase');
+    }
+    if (event.type === 'FOUL' && event.lostBall && state.redsRemaining === 0) {
+      return reject('a red cannot be lost when no reds remain');
+    }
+
+    const wasRespot = state.isRespot;
+    state = updateStateWithEvent(event, state);
+    if (!wasRespot && state.isRespot) respotPhase = 'toss';
+  }
+
+  return { ok: true, state };
+}
+
+export const validatePot = (state: GameState, color: ColorName, logInvalid = true): boolean => {
   const logCtx = { ...modLogCtx, fn: 'validatePot', params: { state, color } };
 
   // Check if trying to pot wrong ball type
   if (!state.onRed && color === 'red') {
-    console.warn({ ...logCtx, wanted: 'colored' }, 'invalid pot');
+    if (logInvalid) console.warn({ ...logCtx, wanted: 'colored' }, 'invalid pot');
     return false;
   }
   if (state.onRed && color !== 'red') {
-    console.warn({ ...logCtx, wanted: 'red' }, 'invalid pot');
+    if (logInvalid) console.warn({ ...logCtx, wanted: 'red' }, 'invalid pot');
     return false;
   }
 
   // Check end game sequence
   const expectedColor = getColors().at(-state.colorsRemaining)![0];
   if (state.redsRemaining === 0 && !state.isFreeBall && color !== expectedColor) {
-    console.warn({ ...logCtx, wanted: expectedColor }, 'invalid pot');
+    if (logInvalid) console.warn({ ...logCtx, wanted: expectedColor }, 'invalid pot');
     return false;
   }
 
@@ -108,7 +187,7 @@ const maybeHandleGameEnd = (state: GameState): Partial<GameState> => {
   };
 };
 
-export const updateStoreWithEvent = (store: Store, newEvent: GameEvent): Store => {
+export const updateStoreWithEvent = <T extends StoreState>(store: T, newEvent: GameEvent): T => {
   const newStore = {
     ...store,
     events: [...store.events, newEvent],

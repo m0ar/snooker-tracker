@@ -14,7 +14,7 @@ import { GET as getGame } from '../../../routes/api/game/[id]/+server';
 import { POST as createTrackedGame } from '../../../routes/api/game/+server';
 import { GET as searchUsers } from '../../../routes/api/users/search/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
-import { _clearLocalGameStore } from '../game/storage';
+import { _clearLocalGameStore, putStoredGame } from '../game/storage';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
@@ -331,6 +331,7 @@ beforeAll(async () => {
   for (const migration of [
     '../../../../migrations/0001_auth.sql',
     '../../../../migrations/0002_auth_rate_limits.sql',
+    '../../../../migrations/0003_tracked_games.sql',
   ]) {
     const sql = await readFile(new URL(migration, import.meta.url), 'utf8');
     const statements = sql
@@ -351,7 +352,8 @@ beforeEach(async () => {
   vi.restoreAllMocks();
   _clearLocalGameStore();
   await database.exec(
-    `DELETE FROM sessions;
+    `DELETE FROM tracked_games;
+     DELETE FROM sessions;
      DELETE FROM users;
      DELETE FROM auth_rate_limits;`,
   );
@@ -1021,7 +1023,7 @@ describe('safe user discovery and tracked games', () => {
 
     const loaded = (await getGame({
       params: { id: gameId },
-      platform: { env: {} },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
     } as unknown as RequestEvent)) as Response;
     expect(loaded.status).toBe(200);
     expect(await loaded.json()).toEqual({
@@ -1032,6 +1034,7 @@ describe('safe user discovery and tracked games', () => {
         { userId: 'creator-id', username: 'Creator' },
         { userId: 'opponent-id', username: 'Opponent' },
       ],
+      revision: 0,
     });
   });
 
@@ -1052,6 +1055,7 @@ describe('safe user discovery and tracked games', () => {
         { userId: 'opponent-id', username: 'Opponent' },
       ],
       events: [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
+      revision: 0,
     };
     const updateEvent = (userId: string, body: unknown) =>
       ({
@@ -1062,7 +1066,7 @@ describe('safe user discovery and tracked games', () => {
         }),
         params: { id: gameId },
         locals: { user: { id: userId, username: 'Any' } },
-        platform: { env: {} },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
       }) as unknown as RequestEvent;
 
     const forbidden = (await saveGame(updateEvent('opponent-id', game))) as Response;
@@ -1073,12 +1077,17 @@ describe('safe user discovery and tracked games', () => {
     expect(immutable.status).toBe(409);
     const saved = (await saveGame(updateEvent('creator-id', game))) as Response;
     expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ success: true, revision: 1 });
+    const stale = (await saveGame(updateEvent('creator-id', game))) as Response;
+    expect(stale.status).toBe(409);
 
     const loaded = (await getGame({
       params: { id: gameId },
-      platform: { env: {} },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
     } as unknown as RequestEvent)) as Response;
-    expect((await loaded.json()).events).toHaveLength(1);
+    const loadedGame = await loaded.json();
+    expect(loadedGame.events).toHaveLength(1);
+    expect(loadedGame.revision).toBe(1);
   });
 
   it('keeps legacy updates anonymous but rejects conversion to tracked identity', async () => {
@@ -1108,11 +1117,42 @@ describe('safe user discovery and tracked games', () => {
           }),
         )) as Response
       ).status,
-    ).toBe(409);
+    ).toBe(400);
+    expect(
+      (
+        (await saveGame(
+          requestFor({
+            ...legacy,
+            creatorId: 'forged',
+            participants: [
+              { userId: 'forged', username: 'Forged' },
+              { userId: 'victim', username: 'Victim' },
+            ],
+            revision: 0,
+          }),
+        )) as Response
+      ).status,
+    ).toBe(404);
     const loaded = (await getGame({
       params: { id: 'legacy-frame' },
       platform: { env: {} },
     } as unknown as RequestEvent)) as Response;
     expect(await loaded.json()).toEqual(legacy);
+
+    await putStoredGame({
+      gameId: 'forged-kv-frame',
+      events: [],
+      creatorId: 'forged',
+      participants: [
+        { userId: 'forged', username: 'Forged' },
+        { userId: 'victim', username: 'Victim' },
+      ],
+      revision: 99,
+    });
+    const forgedLoaded = (await getGame({
+      params: { id: 'forged-kv-frame' },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(await forgedLoaded.json()).toEqual({ gameId: 'forged-kv-frame', events: [] });
   });
 });

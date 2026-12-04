@@ -15,7 +15,10 @@ export function isSameOriginRequest(request: Request): boolean {
   }
 }
 
-export async function readJsonObject(request: Request): Promise<JsonBodyResult> {
+export async function readJsonObject(
+  request: Request,
+  maxBytes = MAX_AUTH_BODY_BYTES,
+): Promise<JsonBodyResult> {
   const contentType = request.headers.get('content-type');
   const mimeType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
   if (mimeType !== 'application/json') {
@@ -23,7 +26,7 @@ export async function readJsonObject(request: Request): Promise<JsonBodyResult> 
   }
 
   const declaredLength = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_AUTH_BODY_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     return { ok: false, status: 413, message: 'Request body is too large' };
   }
 
@@ -36,7 +39,7 @@ export async function readJsonObject(request: Request): Promise<JsonBodyResult> 
     const { done, value } = await reader.read();
     if (done) break;
     length += value.byteLength;
-    if (length > MAX_AUTH_BODY_BYTES) {
+    if (length > maxBytes) {
       await reader.cancel();
       return { ok: false, status: 413, message: 'Request body is too large' };
     }

@@ -24,9 +24,11 @@ export interface GameParticipant {
 export interface PersistedGame {
   gameId: string;
   events: GameEvent[];
-  /** Present together only for server-created, registered-player games. */
+  /** Present together only when returned from the authoritative tracked-game D1 row. */
   creatorId?: string;
   participants?: [GameParticipant, GameParticipant];
+  /** Optimistic concurrency token for an authoritative tracked game. */
+  revision?: number;
 }
 
 export type PlayerNames = [string, string];

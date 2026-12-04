@@ -72,6 +72,12 @@
           ? 'Verification could not be accepted. The verification service may be unavailable; please try again later.'
           : authErrorMessage(mode, response.status);
     } catch {
+      // A submitted Turnstile token may have reached Siteverify even when the browser never
+      // received a response. Treat that single-use token as spent and mount a fresh widget.
+      if (usedChallenge && challenge) {
+        challengeToken = '';
+        challengeVersion += 1;
+      }
       error = 'Account service could not be reached. Check your connection and try again.';
     } finally {
       loading = false;

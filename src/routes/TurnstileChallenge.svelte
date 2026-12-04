@@ -31,7 +31,11 @@
       let script = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null;
       const loaded = () => {
         if (window.turnstile) resolve(window.turnstile);
-        else reject(new Error('Turnstile did not initialize'));
+        else {
+          script?.remove();
+          loader = null;
+          reject(new Error('Turnstile did not initialize'));
+        }
       };
       const failed = () => {
         script?.remove();

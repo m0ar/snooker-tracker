@@ -1,9 +1,10 @@
 <script lang="ts">
   import { createSnookerStore } from '$lib/snooker-store';
+  import { GameSaveError } from '$lib/api';
   import { colors, playerNamesForGame } from '$lib/types';
   import { getColors } from '$lib/state-utils';
   import FoulDialogue from '../FoulDialogue.svelte';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { replaceState } from '$app/navigation';
   import { page } from '$app/stores';
   import EventList from '../EventList.svelte';
@@ -26,8 +27,13 @@
     nextGameError = '';
     try {
       await store.resetGame();
-    } catch {
-      nextGameError = 'Could not create the next game. Please return home and try again.';
+    } catch (cause) {
+      nextGameError =
+        cause instanceof GameSaveError
+          ? cause.status === 409
+            ? 'This game changed elsewhere and could not be saved. Reload before starting the next frame.'
+            : 'The completed game could not be saved. Check your connection and try again.'
+          : 'Could not create the next game. Please return home and try again.';
       startingNext = false;
     }
   }
@@ -37,6 +43,8 @@
       replaceState(`/game/${$store.gameId}`, $page.state);
     }
   });
+
+  onDestroy(() => store.dispose());
 </script>
 
 <div class="mx-auto w-full max-w-md rounded-lg bg-white p-6 shadow-lg">
@@ -81,7 +89,7 @@
     <div class="mb-4 text-center">
       <div>Reds Remaining: {game.redsRemaining}</div>
 
-      {#if game.isRespot && game.respotChoice === undefined}
+      {#if game.isRespot}
         <div class="mt-2 text-sm text-gray-600">
           {#if game.respotChoice === undefined}
             <button

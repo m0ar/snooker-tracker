@@ -1,3 +1,5 @@
+import { readJsonObject, type JsonBodyResult } from '$lib/server/auth/request';
+import { replayGameEvents } from '$lib/state-utils';
 import { colors, FOUL_POINTS, type GameEvent, type PersistedGame } from '$lib/types';
 
 export const GAME_ID_MAX_LENGTH = 128;
@@ -88,7 +90,9 @@ function isParticipant(value: unknown): boolean {
 }
 
 export function isTrackedGame(game: PersistedGame): boolean {
-  return game.creatorId !== undefined || game.participants !== undefined;
+  return (
+    game.creatorId !== undefined || game.participants !== undefined || game.revision !== undefined
+  );
 }
 
 export function hasValidTrackedIdentity(game: PersistedGame): boolean {
@@ -101,7 +105,9 @@ export function hasValidTrackedIdentity(game: PersistedGame): boolean {
     isParticipant(game.participants[0]) &&
     isParticipant(game.participants[1]) &&
     game.participants[0].userId !== game.participants[1].userId &&
-    game.participants.some((participant) => participant.userId === game.creatorId)
+    game.participants.some((participant) => participant.userId === game.creatorId) &&
+    isInteger(game.revision) &&
+    game.revision >= 0
   );
 }
 
@@ -115,34 +121,52 @@ export function sameTrackedIdentity(left: PersistedGame, right: PersistedGame): 
   );
 }
 
+export function validateEventHistory(events: unknown): events is GameEvent[] {
+  if (!Array.isArray(events) || events.length > GAME_EVENTS_MAX) return false;
+  if (!events.every((event, index) => isValidGameEvent(event, index))) return false;
+  return replayGameEvents(events).ok;
+}
+
 export function validatePersistedGame(value: unknown): value is PersistedGame {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const game = value as PersistedGame;
-  if (!isValidGameId(game.gameId) || !Array.isArray(game.events)) return false;
-  if (game.events.length > GAME_EVENTS_MAX) return false;
-  if (!game.events.every((event, index) => isValidGameEvent(event, index))) return false;
+  if (!isValidGameId(game.gameId) || !validateEventHistory(game.events)) return false;
 
   const keys = Object.keys(value as Record<string, unknown>);
-  if (keys.some((key) => !['gameId', 'events', 'creatorId', 'participants'].includes(key))) {
-    return false;
+  if (isTrackedGame(game)) {
+    return (
+      hasKeys(value as Record<string, unknown>, [
+        'gameId',
+        'events',
+        'creatorId',
+        'participants',
+        'revision',
+      ]) && hasValidTrackedIdentity(game)
+    );
   }
-  return isTrackedGame(game) ? hasValidTrackedIdentity(game) : true;
+  return keys.length === 2 && hasKeys(value as Record<string, unknown>, ['gameId', 'events']);
 }
 
-export async function readBoundedGame(request: Request): Promise<PersistedGame | null> {
-  const contentLength = request.headers.get('content-length');
-  if (contentLength && Number(contentLength) > GAME_BODY_MAX_BYTES) return null;
-  let text: string;
-  try {
-    text = await request.text();
-  } catch {
-    return null;
+/**
+ * KV is legacy-only. Its key supplies the ID and every client-forgeable tracking field is ignored.
+ * Invalid/unreplayable legacy logs are not exposed as authoritative game state.
+ */
+export function sanitizeLegacyGame(value: unknown, gameId: string): PersistedGame | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const events = (value as Record<string, unknown>).events;
+  if (!validateEventHistory(events)) return null;
+  return { gameId, events };
+}
+
+export type GameBodyResult =
+  | { ok: true; value: PersistedGame }
+  | { ok: false; status: 400 | 413 | 415; message: string };
+
+export async function readBoundedGame(request: Request): Promise<GameBodyResult> {
+  const body: JsonBodyResult = await readJsonObject(request, GAME_BODY_MAX_BYTES);
+  if (!body.ok) return body;
+  if (!validatePersistedGame(body.value)) {
+    return { ok: false, status: 400, message: 'Invalid game state' };
   }
-  if (new TextEncoder().encode(text).byteLength > GAME_BODY_MAX_BYTES) return null;
-  try {
-    const value: unknown = JSON.parse(text);
-    return validatePersistedGame(value) ? value : null;
-  } catch {
-    return null;
-  }
+  return { ok: true, value: body.value };
 }

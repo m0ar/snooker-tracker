@@ -1,5 +1,7 @@
+import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
-import { createSnookerStore } from './snooker-store';
+import GamePage from '../routes/game/[id]/+page.svelte';
+import { createInitialState, createSnookerStore } from './snooker-store';
 import { formatEvent } from './state-utils';
 import { playerNamesForGame, type PersistedGame } from './types';
 
@@ -11,6 +13,7 @@ const trackedGame: PersistedGame = {
     { userId: 'creator-id', username: 'Alice' },
     { userId: 'opponent-id', username: 'Bob' },
   ],
+  revision: 0,
 };
 
 describe('named tracked game client behavior', () => {
@@ -22,17 +25,134 @@ describe('named tracked game client behavior', () => {
     expect(formatEvent(miss)).toBe('Player 2 misses');
   });
 
-  it('creates the next tracked frame through the server path with the same opponent', async () => {
-    const createTrackedGame = vi.fn(async () => 'second-frame');
-    const navigate = vi.fn(async () => undefined);
+  it('flushes and acknowledges the latest revision before creating and navigating', async () => {
+    const order: string[] = [];
+    const saveState = vi.fn(async (game: PersistedGame) => {
+      order.push(`save:${game.events.length}:${game.revision}`);
+      return 1;
+    });
+    const createTrackedGame = vi.fn(async () => {
+      order.push('create');
+      return 'second-frame';
+    });
+    const navigate = vi.fn(async () => {
+      order.push('navigate');
+    });
     const store = createSnookerStore(trackedGame, undefined, {
+      saveState,
       createTrackedGame,
       navigate,
+      saveDelayMs: 60_000,
     });
+    store.handleMiss();
 
     await store.resetGame();
 
+    expect(order).toEqual(['save:1:0', 'create', 'navigate']);
+    expect(store.getState().revision).toBe(1);
     expect(createTrackedGame).toHaveBeenCalledWith('opponent-id');
     expect(navigate).toHaveBeenCalledWith('/game/second-frame');
+    store.dispose();
+  });
+
+  it('does not create or navigate when the completion flush fails', async () => {
+    const createTrackedGame = vi.fn(async () => 'second-frame');
+    const navigate = vi.fn(async () => undefined);
+    const store = createSnookerStore(trackedGame, undefined, {
+      saveState: vi.fn(async () => {
+        throw new Error('conflict');
+      }),
+      createTrackedGame,
+      navigate,
+      saveDelayMs: 60_000,
+    });
+    store.handleMiss();
+
+    await expect(store.resetGame()).rejects.toThrow('conflict');
+    expect(createTrackedGame).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    store.dispose();
+  });
+
+  it('renders the respot choice after a toss and continues play after the choice', () => {
+    const toss = {
+      type: 'RESPOT_TOSS_WINNER',
+      player: 1,
+      timestamp: 1,
+      sequenceNumber: 0,
+    } as const;
+    const choice = {
+      type: 'RESPOT_CHOICE',
+      player: 1,
+      goFirst: true,
+      timestamp: 2,
+      sequenceNumber: 1,
+    } as const;
+    const afterToss = render(GamePage, {
+      props: {
+        data: { initialState: { ...trackedGame, events: [toss] }, user: null },
+      },
+    }).body;
+    const afterChoice = render(GamePage, {
+      props: {
+        data: { initialState: { ...trackedGame, events: [toss, choice] }, user: null },
+      },
+    }).body;
+
+    expect(afterToss).toContain('Bob to choose who goes first');
+    expect(afterToss).toContain('Go First');
+    expect(afterChoice).not.toContain('to choose who goes first');
+    expect(afterChoice).toContain('Red');
+  });
+
+  it('renders the newly loaded route ID and empty log rather than the prior route state', () => {
+    const first = render(GamePage, {
+      props: {
+        data: {
+          initialState: {
+            ...trackedGame,
+            events: [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
+          },
+          user: { id: 'creator-id', username: 'Alice' },
+        },
+      },
+    }).body;
+    const second = render(GamePage, {
+      props: {
+        data: {
+          initialState: { ...trackedGame, gameId: 'second-frame', events: [], revision: 0 },
+          user: { id: 'creator-id', username: 'Alice' },
+        },
+      },
+    }).body;
+
+    expect(first).toContain('first-frame');
+    expect(first).toContain('Alice misses');
+    expect(second).toContain('second-frame');
+    expect(second).not.toContain('first-frame');
+    expect(second).not.toContain('Alice misses');
+  });
+
+  it('recreates empty rendered state for the new route instead of retaining a completed frame', () => {
+    const completed = createInitialState();
+    completed.isOver = true;
+    completed.winner = 0;
+    const oldStore = createSnookerStore(trackedGame, completed, { canPersist: false });
+
+    // The keyed game page destroys this instance and constructs from the newly loaded game.
+    oldStore.dispose();
+    const nextStore = createSnookerStore(
+      { ...trackedGame, gameId: 'second-frame', events: [], revision: 0 },
+      undefined,
+      { canPersist: false },
+    );
+
+    expect(oldStore.getState().currentState.isOver).toBe(true);
+    expect(nextStore.getState()).toMatchObject({
+      gameId: 'second-frame',
+      events: [],
+      currentState: { isOver: false, scores: [0, 0] },
+    });
+    nextStore.dispose();
   });
 });

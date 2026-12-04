@@ -9,14 +9,19 @@ export class GameStorageUnavailableError extends Error {}
 export async function getStoredGame(
   gameId: string,
   gameStates?: KVNamespace,
-): Promise<PersistedGame | null> {
-  if (dev) {
-    const value = localGameStore.get(gameId);
-    return value ? (JSON.parse(value) as PersistedGame) : null;
+): Promise<unknown | null> {
+  const value = dev ? localGameStore.get(gameId) : await readKv(gameId, gameStates);
+  if (!value) return null;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return null;
   }
+}
+
+async function readKv(gameId: string, gameStates?: KVNamespace): Promise<string | null> {
   if (!gameStates) throw new GameStorageUnavailableError('GAME_STATES binding is unavailable');
-  const value = await gameStates.get(gameId);
-  return value ? (JSON.parse(value) as PersistedGame) : null;
+  return gameStates.get(gameId);
 }
 
 export async function putStoredGame(game: PersistedGame, gameStates?: KVNamespace): Promise<void> {

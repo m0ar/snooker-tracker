@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import type { PersistedGame } from '$lib/types';
-import { GAME_EVENTS_MAX, sameTrackedIdentity, validatePersistedGame } from './validation';
+import type { GameEvent, PersistedGame } from '$lib/types';
+import {
+  GAME_EVENTS_MAX,
+  readBoundedGame,
+  sameTrackedIdentity,
+  validateEventHistory,
+  validatePersistedGame,
+} from './validation';
+import { replayGameEvents } from '$lib/state-utils';
+
+type NewEvent = GameEvent extends infer Event
+  ? Event extends GameEvent
+    ? Omit<Event, 'timestamp' | 'sequenceNumber'>
+    : never
+  : never;
 
 const tracked: PersistedGame = {
   gameId: 'server-id',
@@ -10,10 +23,40 @@ const tracked: PersistedGame = {
     { userId: 'user-1', username: 'Alice' },
     { userId: 'user-2', username: 'Bob' },
   ],
+  revision: 0,
 };
 
+function tiedFrame(): GameEvent[] {
+  const events: GameEvent[] = [];
+  const add = (event: NewEvent) => {
+    events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as GameEvent);
+  };
+  for (let index = 0; index < 21; index += 1) {
+    add({ type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: true });
+  }
+  for (let index = 0; index < 15; index += 1) {
+    add({ type: 'POT', player: 0, color: 'red', points: 1 });
+    add({ type: 'POT', player: 0, color: 'black', points: 7 });
+  }
+  for (const [color, points] of [
+    ['yellow', 2],
+    ['green', 3],
+    ['brown', 4],
+    ['blue', 5],
+    ['pink', 6],
+    ['black', 7],
+  ] as const) {
+    add({ type: 'POT', player: 0, color, points });
+  }
+  return events;
+}
+
+function append(events: GameEvent[], event: NewEvent) {
+  events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as GameEvent);
+}
+
 describe('persisted game validation', () => {
-  it('accepts backward-compatible legacy documents and complete tracked identities', () => {
+  it('accepts replayable legacy documents and revisioned tracked identities', () => {
     expect(validatePersistedGame({ gameId: 'old-friendly-id', events: [] })).toBe(true);
     expect(validatePersistedGame(tracked)).toBe(true);
   });
@@ -35,10 +78,81 @@ describe('persisted game validation', () => {
     ).toBe(false);
   });
 
-  it('compares every immutable identity field', () => {
+  it('compares every immutable identity field without treating it as provenance', () => {
     expect(sameTrackedIdentity(tracked, structuredClone(tracked))).toBe(true);
     const renamed = structuredClone(tracked);
     renamed.participants![1].username = 'Mallory';
     expect(sameTrackedIdentity(tracked, renamed)).toBe(false);
+  });
+
+  it('rejects wrong actors, illegal pots, timestamp reordering, and events after completion', () => {
+    expect(
+      validateEventHistory([{ type: 'MISS', player: 1, timestamp: 1, sequenceNumber: 0 }]),
+    ).toBe(false);
+    expect(
+      validateEventHistory([
+        { type: 'POT', player: 0, color: 'black', points: 7, timestamp: 1, sequenceNumber: 0 },
+      ]),
+    ).toBe(false);
+    expect(
+      validateEventHistory([
+        { type: 'MISS', player: 0, timestamp: 2, sequenceNumber: 0 },
+        { type: 'MISS', player: 1, timestamp: 1, sequenceNumber: 1 },
+      ]),
+    ).toBe(false);
+
+    const completed = tiedFrame();
+    append(completed, { type: 'RESPOT_TOSS_WINNER', player: 1 });
+    append(completed, { type: 'RESPOT_CHOICE', player: 1, goFirst: true });
+    append(completed, { type: 'POT', player: 1, color: 'black', points: 7 });
+    append(completed, { type: 'MISS', player: 1 });
+    expect(validateEventHistory(completed)).toBe(false);
+  });
+
+  it('enforces toss-choice ordering and actor, then continues the respotted black', () => {
+    const valid = tiedFrame();
+    append(valid, { type: 'RESPOT_TOSS_WINNER', player: 1 });
+    append(valid, { type: 'RESPOT_CHOICE', player: 1, goFirst: false });
+    const replayed = replayGameEvents(valid);
+    expect(replayed).toMatchObject({
+      ok: true,
+      state: { isRespot: false, currentPlayer: 0, respotChoice: undefined },
+    });
+
+    const wrongActor = tiedFrame();
+    append(wrongActor, { type: 'RESPOT_TOSS_WINNER', player: 1 });
+    append(wrongActor, { type: 'RESPOT_CHOICE', player: 0, goFirst: true });
+    expect(validateEventHistory(wrongActor)).toBe(false);
+
+    const skippedChoice = tiedFrame();
+    append(skippedChoice, { type: 'RESPOT_TOSS_WINNER', player: 1 });
+    append(skippedChoice, { type: 'POT', player: 0, color: 'black', points: 7 });
+    expect(validateEventHistory(skippedChoice)).toBe(false);
+  });
+
+  it('cancels an oversized streamed body before buffering the remaining chunks', async () => {
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls <= 4) controller.enqueue(new Uint8Array(100 * 1024));
+        else controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const request = new Request('https://snooker.example/api/game/streamed', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': '1' },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+
+    const result = await readBoundedGame(request);
+    expect(result).toMatchObject({ ok: false, status: 413 });
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(5);
   });
 });

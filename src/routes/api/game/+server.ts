@@ -1,7 +1,7 @@
 import { findSafeUserById } from '$lib/server/auth/data';
 import { hasExactKeys, isSameOriginRequest, readJsonObject } from '$lib/server/auth/request';
-import { GameStorageUnavailableError, putStoredGame } from '$lib/server/game/storage';
-import type { PersistedGame } from '$lib/types';
+import { insertTrackedGame, trackedGameExists } from '$lib/server/game/data';
+import { GameStorageUnavailableError, getStoredGame } from '$lib/server/game/storage';
 import { json, type RequestHandler } from '@sveltejs/kit';
 
 const headers = { 'cache-control': 'no-store' };
@@ -34,17 +34,35 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
     if (!opponent)
       return json({ error: 'Selected opponent is unavailable' }, { status: 404, headers });
 
-    const game: PersistedGame = {
-      gameId: crypto.randomUUID(),
-      events: [],
-      creatorId: locals.user.id,
-      participants: [
-        { userId: locals.user.id, username: locals.user.username },
-        { userId: opponent.id, username: opponent.username },
-      ],
-    };
-    await putStoredGame(game, platform?.env?.GAME_STATES);
-    return json({ gameId: game.gameId }, { status: 201, headers });
+    // UUIDs are server-generated and checked against both authorities. KV can never confer
+    // tracked provenance, but avoiding an existing legacy key prevents ambiguous public URLs.
+    let gameId: string | undefined;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = crypto.randomUUID();
+      const [inD1, inKv] = await Promise.all([
+        trackedGameExists(database, candidate),
+        getStoredGame(candidate, platform?.env?.GAME_STATES),
+      ]);
+      if (!inD1 && !inKv) {
+        gameId = candidate;
+        break;
+      }
+    }
+    if (!gameId) throw new Error('Could not allocate a unique tracked game ID');
+
+    await insertTrackedGame(
+      database,
+      {
+        gameId,
+        creatorId: locals.user.id,
+        participants: [
+          { userId: locals.user.id, username: locals.user.username },
+          { userId: opponent.id, username: opponent.username },
+        ],
+      },
+      Date.now(),
+    );
+    return json({ gameId }, { status: 201, headers });
   } catch (error) {
     if (!(error instanceof GameStorageUnavailableError)) {
       console.warn('Tracked game creation is temporarily unavailable');

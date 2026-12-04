@@ -2,7 +2,7 @@
 
 Your snooker game companion, tracking scores and compiling performance metrics to help you get better!
 
-Built as a progressive web app using Svelte/SvelteKit, running on Cloudflare Pages and Cloudflare Workers, using Durable Objects and KV for game states, and D1 for historical results for analysis.
+Built as a progressive web app using Svelte/SvelteKit on Cloudflare Pages and Workers. D1 is authoritative for registered-player game state and future history; KV is retained only for legacy anonymous game links.
 
 ## Developing 🧑‍💻
 
@@ -54,7 +54,7 @@ client address during server-side Cloudflare Siteverify validation and permits o
 verification without clearing the account throttle first. Cloudflare Siteverify enforces the
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Only a successful password verification clears the account counter.
-Apply all migrations through `0002_auth_rate_limits.sql` before deploying these handlers.
+Apply all migrations through `0003_tracked_games.sql` before deploying these handlers.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
@@ -79,15 +79,36 @@ Search requires a session, excludes the caller, returns at most 10 `{ id, userna
 and is never shared-cacheable. A selected opponent ID is resolved again in D1 when the server
 creates a game; the browser cannot supply participant names or creator identity.
 
-Server-created tracked game documents add `creatorId` and two immutable participant snapshots
-(`userId` and `username`) to the existing KV document. Only the creator may write scoring events;
-the other participant and anonymous visitors have read-only access. Starting another frame for
-the pair calls the authenticated creation endpoint and receives a fresh server-generated ID.
-Legacy documents without participant metadata still load and retain anonymous update behavior,
-but cannot be converted into tracked games, so they remain ineligible for future registered-user
-history. Event logs are structurally validated, sequential, limited to 1,000 events, and request
-bodies are limited to 256 KiB. No completed-game/history rows are persisted yet, and this feature
-requires no new D1 migration beyond the authentication schema.
+Migration `0003_tracked_games.sql` adds the authoritative `tracked_games` D1 table. A tracked row
+contains its server-generated ID, creator foreign key, immutable participant IDs and display-name
+snapshots, validated event payload, server-derived state payload, status, timestamps, and an integer
+revision. Creator/participant and status indexes support later history work, but no history
+aggregation is performed yet.
+
+Only the creator may write scoring events; the other participant and anonymous visitors have
+read-only access. Updates are a single compare-and-swap (`UPDATE ... WHERE game_id = ? AND
+creator_id = ? AND revision = ?`) and return the newly acknowledged revision. D1 writes use its
+primary semantics, while authoritative reads and failed-CAS classification request a
+`first-primary` session when the runtime supports D1 sessions. This deliberately avoids replica
+lag turning a newly created game into a legacy game or misclassifying an optimistic-concurrency
+conflict. The client flushes and acknowledges the latest revision before it creates/navigates to a
+new frame for the same server-authorized pair.
+
+KV remains only the compatibility store for anonymous links. On every request D1 is checked first;
+a KV value is interpreted as legacy by taking only its event log and the requested KV key. Any
+forged creator, participant, or revision fields in a pre-cutover KV value are discarded and never
+confer provenance or history eligibility. Likewise, a request containing tracking metadata cannot
+create or update a missing D1 row. Tracked IDs are generated server-side and checked against both
+D1 and KV before insertion. Existing tracked-looking KV documents from the unreleased pre-cutover
+implementation are intentionally treated as unverified legacy data and are not migrated.
+
+Every submitted event history is structurally checked and replayed through the server-safe snooker
+state machine. Replay enforces contiguous sequence and timestamp order, the legal actor and ball,
+respot toss/choice order and actor, and completion as a terminal state; D1 state is derived only
+from that replay. Logs remain limited to 1,000 events. The 256 KiB request limit is enforced while
+streaming bytes (including chunked or falsely declared bodies), before fatal UTF-8 decoding and
+JSON parsing. Deploy the schema migration before application code because tracked creation returns
+`503` if the D1 table/binding is unavailable.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview
