@@ -15,6 +15,12 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 
 const headers = { 'cache-control': 'no-store' };
 
+function isActiveGameReactivationLimit(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)).includes(
+    'active_game_reactivation_limit',
+  );
+}
+
 export const GET: RequestHandler = async ({ params, platform, locals, getClientAddress }) => {
   if (!isValidGameId(params.id)) {
     return json({ error: 'Invalid game ID' }, { status: 400, headers });
@@ -121,6 +127,15 @@ export const POST: RequestHandler = async ({ request, params, platform, locals }
         );
     }
   } catch (error) {
+    if (isActiveGameReactivationLimit(error)) {
+      return json(
+        {
+          error: 'Complete another active tracked game before reopening this one',
+          code: 'active_game_limit',
+        },
+        { status: 409, headers },
+      );
+    }
     if (!(error instanceof GameStorageUnavailableError)) {
       console.warn('Game save is temporarily unavailable');
     }

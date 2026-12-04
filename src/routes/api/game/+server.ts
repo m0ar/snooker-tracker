@@ -131,11 +131,10 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
         );
       }
       if (bounded === 'ip' || bounded === 'account') {
-        const keyHash = bounded === 'ip' ? creationIpHash : creationAccountHash;
         const retryAfter = await getCreationRetryAfter(
           database,
-          bounded,
-          keyHash,
+          creationIpHash,
+          creationAccountHash,
           Math.floor(now / 1000),
         );
         return json(

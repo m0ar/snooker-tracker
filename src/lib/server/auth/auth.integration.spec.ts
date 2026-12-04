@@ -11,7 +11,7 @@ import { GET as searchUsers } from '../../../routes/api/users/search/+server';
 import { GET as getStatistics } from '../../../routes/api/statistics/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
 import { _clearLocalGameStore, _putRawLocalGame, putStoredGame } from '../game/storage';
-import { replayGameEvents } from '$lib/state-utils';
+import { createInitialState, replayGameEvents } from '$lib/state-utils';
 import { getTrackedGame } from '../game/data';
 import { getCareerStatistics } from '../statistics/data';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
@@ -551,6 +551,7 @@ beforeAll(async () => {
     '../../../../migrations/0003_tracked_games.sql',
     '../../../../migrations/0004_completed_game_results.sql',
     '../../../../migrations/0005_creation_security.sql',
+    '../../../../migrations/0006_atomic_security_guards.sql',
   ]) {
     await applyMigration(database, migration);
   }
@@ -570,6 +571,7 @@ beforeEach(async () => {
      DELETE FROM users;
      DELETE FROM auth_rate_limits;
      DELETE FROM api_rate_limits;
+     DELETE FROM api_rate_limit_attempts;
      DELETE FROM tracked_game_creation_limits;`,
   );
 });
@@ -739,6 +741,120 @@ describe('real D1 authenticated read throttles', () => {
         )
       ).allowed,
     ).toBe(false);
+  });
+
+  it('atomically enforces concurrent reads without retaining temporary attempts', async () => {
+    const now = 60_000;
+    const results = await Promise.all(
+      Array.from({ length: USER_SEARCH_LIMIT + 20 }, () =>
+        consumeApiRateLimits(
+          database.asDatabase(),
+          'search',
+          'concurrent-account',
+          '198.51.100.100',
+          now,
+        ),
+      ),
+    );
+    expect(results.filter(({ allowed }) => allowed)).toHaveLength(USER_SEARCH_LIMIT);
+    expect(results.filter(({ allowed }) => !allowed)).toHaveLength(20);
+    const counters = await database
+      .prepare(
+        `SELECT scope, attempts FROM api_rate_limits
+         WHERE scope LIKE 'search_%' ORDER BY scope`,
+      )
+      .all<{ scope: string; attempts: number }>();
+    expect(counters.results).toEqual([
+      { scope: 'search_account', attempts: USER_SEARCH_LIMIT },
+      { scope: 'search_ip', attempts: USER_SEARCH_LIMIT },
+    ]);
+    expect(
+      await database.prepare('SELECT COUNT(*) AS count FROM api_rate_limit_attempts').first(),
+    ).toEqual({ count: 0 });
+  });
+
+  it('does not create rotating-IP rows behind an exhausted account gate', async () => {
+    const now = 70_000;
+    for (let attempt = 0; attempt < USER_SEARCH_LIMIT; attempt += 1) {
+      await consumeApiRateLimits(
+        database.asDatabase(),
+        'search',
+        'saturated-account',
+        '198.51.100.110',
+        now,
+      );
+    }
+
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const result = await consumeApiRateLimits(
+        database.asDatabase(),
+        'search',
+        'saturated-account',
+        `198.51.100.${110 + attempt}`,
+        now,
+      );
+      expect(result.allowed).toBe(false);
+    }
+    const ipRows = await database
+      .prepare(`SELECT COUNT(*) AS count FROM api_rate_limits WHERE scope = 'search_ip'`)
+      .first<{ count: number }>();
+    expect(ipRows?.count).toBe(1);
+  });
+
+  it('does not create rotating-account rows behind an exhausted address gate', async () => {
+    const now = 80_000;
+    for (let attempt = 0; attempt < USER_SEARCH_LIMIT; attempt += 1) {
+      await consumeApiRateLimits(
+        database.asDatabase(),
+        'statistics',
+        'seed-account',
+        '198.51.100.120',
+        now,
+      );
+    }
+
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const result = await consumeApiRateLimits(
+        database.asDatabase(),
+        'statistics',
+        `rotating-account-${attempt}`,
+        '198.51.100.120',
+        now,
+      );
+      expect(result.allowed).toBe(false);
+    }
+    const accountRows = await database
+      .prepare(`SELECT COUNT(*) AS count FROM api_rate_limits WHERE scope = 'statistics_account'`)
+      .first<{ count: number }>();
+    expect(accountRows?.count).toBe(1);
+  });
+
+  it('returns the later expiry when both atomic read gates are exhausted', async () => {
+    const now = 90_000;
+    const accountHash = await hashIdentifier('api-rate-limit:legacy_account:max-account');
+    const ipHash = await hashIdentifier('api-rate-limit:legacy_ip:198.51.100.130');
+    for (const [scope, keyHash, expiresAt] of [
+      ['legacy_account', accountHash, now + 200],
+      ['legacy_ip', ipHash, now + 500],
+    ] as const) {
+      await database
+        .prepare(
+          `INSERT INTO api_rate_limits
+             (scope, key_hash, attempts, window_started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .bind(scope, keyHash, LEGACY_READ_LIMIT, now - 400, expiresAt)
+        .run();
+    }
+    expect(
+      await consumeApiRateLimits(
+        database.asDatabase(),
+        'legacy',
+        'max-account',
+        '198.51.100.130',
+        now,
+      ),
+    ).toEqual({ allowed: false, retryAfterSeconds: 500 });
   });
 });
 
@@ -1471,6 +1587,116 @@ describe('safe user discovery and tracked games', () => {
     )) as Response;
     expect(completed.status).toBe(200);
     expect(((await createTrackedGame(makeEvent(6))) as Response).status).toBe(201);
+
+    const rejectedUndo = (await saveGame(
+      saveEventFor(games[0].gameId, {
+        ...loaded,
+        revision: 1,
+        events: terminal.slice(0, -1),
+      }),
+    )) as Response;
+    expect(rejectedUndo.status).toBe(409);
+    expect(rejectedUndo.headers.get('cache-control')).toBe('no-store');
+    expect(await rejectedUndo.json()).toMatchObject({ code: 'active_game_limit' });
+    expect(await storedResult(games[0].gameId)).toMatchObject({ status: 'completed', revision: 1 });
+  });
+
+  it('serializes concurrent creation and reactivation at five active games', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const makeEvent = (index: number) =>
+      ({
+        request: authRequest(
+          '/api/game',
+          trackedCreationBody(
+            'opponent-id',
+            `10000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+          ),
+        ),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => '203.0.113.191',
+      }) as unknown as RequestEvent;
+    const games: Array<{ gameId: string }> = [];
+    for (let index = 1; index <= 5; index += 1) {
+      const response = (await createTrackedGame(makeEvent(index))) as Response;
+      games.push((await response.json()) as { gameId: string });
+    }
+    const loaded = await getTrackedGame(database.asDatabase(), games[0].gameId);
+    if (!loaded) throw new Error('Expected tracked game');
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+    expect(
+      ((await saveGame(saveEventFor(games[0].gameId, { ...loaded, events: terminal }))) as Response)
+        .status,
+    ).toBe(200);
+
+    const [reactivated, created] = (await Promise.all([
+      saveGame(
+        saveEventFor(games[0].gameId, {
+          ...loaded,
+          revision: 1,
+          events: terminal.slice(0, -1),
+        }),
+      ),
+      createTrackedGame(makeEvent(6)),
+    ])) as Response[];
+    expect([reactivated.status, created.status].sort()).toEqual([200, 409]);
+    const active = await database
+      .prepare(
+        `SELECT COUNT(*) AS count FROM tracked_games
+         WHERE creator_id = 'creator-id' AND status = 'active'`,
+      )
+      .first<{ count: number }>();
+    expect(active?.count).toBe(5);
+  });
+
+  it('enforces canonical UUID-v4 creation keys for direct D1 inserts and updates', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const insertDirectly = (gameId: string, creationKey: string | null) =>
+      database
+        .prepare(
+          `INSERT INTO tracked_games (
+             game_id, creator_id, player_one_id, player_one_username,
+             player_two_id, player_two_username, events_json, state_json,
+             revision, status, created_at, updated_at, creation_key,
+             creation_ip_hash, creation_account_hash
+           ) VALUES (?, 'creator-id', 'creator-id', 'Creator',
+             'opponent-id', 'Opponent', '[]', ?, 0, 'active', 1000, 1000, ?, ?, ?)`,
+        )
+        .bind(
+          gameId,
+          JSON.stringify(createInitialState()),
+          creationKey,
+          creationKey === null ? null : 'a'.repeat(64),
+          creationKey === null ? null : 'b'.repeat(64),
+        )
+        .run();
+
+    for (const [label, key] of [
+      ['invalid-character', '00000000-0000-4000-8000-00000000000g'],
+      ['uppercase', 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'],
+      ['wrong-version', '00000000-0000-5000-8000-000000000000'],
+      ['wrong-variant', '00000000-0000-4000-7000-000000000000'],
+    ]) {
+      await expect(insertDirectly(label, key)).rejects.toThrow('invalid_creation_key');
+    }
+
+    const validKey = '00000000-0000-4000-8000-000000000001';
+    await expect(insertDirectly('valid-key', validKey)).resolves.toBeDefined();
+    await expect(insertDirectly('null-key', null)).resolves.toBeDefined();
+    await expect(
+      database
+        .prepare(`UPDATE tracked_games SET creation_key = ? WHERE game_id = 'valid-key'`)
+        .bind('00000000-0000-4000-C000-000000000001')
+        .run(),
+    ).rejects.toThrow('invalid_creation_key');
+    expect(
+      await database
+        .prepare(`SELECT creation_key FROM tracked_games WHERE game_id = 'valid-key'`)
+        .first(),
+    ).toEqual({ creation_key: validKey });
   });
 
   it('fails tracked creation closed when no trusted client address is available', async () => {
@@ -1535,6 +1761,61 @@ describe('safe user discovery and tracked games', () => {
         .bind(accountHash)
         .first(),
     ).toEqual({ attempts: 1 });
+  });
+
+  it('uses the later expiry when both creation gates are exhausted in either ordering', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    vi.spyOn(Date, 'now').mockReturnValue(3_000_000);
+    const address = '203.0.113.192';
+    const accountHash = await hashIdentifier('tracked-game-creation:account:creator-id');
+    const ipHash = await hashIdentifier(`tracked-game-creation:ip:${address}`);
+    for (const [scope, keyHash, attempts] of [
+      ['account', accountHash, 10],
+      ['ip', ipHash, 30],
+    ] as const) {
+      await database
+        .prepare(
+          `INSERT INTO tracked_game_creation_limits
+             (scope, key_hash, attempts, window_started_at, expires_at)
+           VALUES (?, ?, ?, 2999, 3100)`,
+        )
+        .bind(scope, keyHash, attempts)
+        .run();
+    }
+    const event = (suffix: number) =>
+      ({
+        request: authRequest(
+          '/api/game',
+          trackedCreationBody(
+            'opponent-id',
+            `20000000-0000-4000-8000-${String(suffix).padStart(12, '0')}`,
+          ),
+        ),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => address,
+      }) as unknown as RequestEvent;
+
+    await database
+      .prepare(
+        `UPDATE tracked_game_creation_limits
+         SET expires_at = CASE scope WHEN 'account' THEN 3400 ELSE 3200 END`,
+      )
+      .run();
+    const accountLater = (await createTrackedGame(event(1))) as Response;
+    expect(accountLater.status).toBe(429);
+    expect(accountLater.headers.get('retry-after')).toBe('400');
+
+    await database
+      .prepare(
+        `UPDATE tracked_game_creation_limits
+         SET expires_at = CASE scope WHEN 'account' THEN 3200 ELSE 3500 END`,
+      )
+      .run();
+    const ipLater = (await createTrackedGame(event(2))) as Response;
+    expect(ipLater.status).toBe(429);
+    expect(ipLater.headers.get('retry-after')).toBe('500');
   });
 
   it('enforces the exact trusted-address creation threshold without retaining the address', async () => {
@@ -1712,6 +1993,10 @@ describe('safe user discovery and tracked games', () => {
         '../../../../migrations/0004_completed_game_results.sql',
       );
       await applyMigration(migrationDatabase, '../../../../migrations/0005_creation_security.sql');
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0006_atomic_security_guards.sql',
+      );
       const row = await migrationDatabase
         .prepare(
           `SELECT revision, status, player_one_score, player_two_score, winner_slot, winner_id,

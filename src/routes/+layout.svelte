@@ -44,7 +44,7 @@
       type: navigation.type,
       source: navigation.from?.url.href ?? null,
       destination: navigation.to?.url.href ?? null,
-      delta: navigation.delta,
+      delta: navigation.type === 'popstate' ? navigation.delta : undefined,
       willUnload: navigation.willUnload,
       cancel: navigation.cancel,
       complete: navigation.complete,

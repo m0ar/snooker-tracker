@@ -1,4 +1,4 @@
-import { dev } from '$app/environment';
+import { DEV as dev } from 'esm-env';
 import {
   isValidChallengeToken,
   type ChallengeVerifier,

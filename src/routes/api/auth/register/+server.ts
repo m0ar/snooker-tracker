@@ -1,4 +1,4 @@
-import { dev } from '$app/environment';
+import { DEV as dev } from 'esm-env';
 import { createUserId, hashPassword } from '$lib/server/auth/crypto';
 import {
   createUserWithSession,

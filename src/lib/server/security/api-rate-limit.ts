@@ -5,15 +5,11 @@ export const API_RATE_LIMIT_WINDOW_SECONDS = 15 * 60;
 export const LEGACY_READ_LIMIT = 30;
 export const USER_SEARCH_LIMIT = 120;
 export const STATISTICS_READ_LIMIT = 120;
-const RATE_LIMIT_ROW_CAP = 121;
-const EXPIRED_ROW_CLEANUP_LIMIT = 100;
 
 export type ApiRateResource = 'legacy' | 'search' | 'statistics';
-type ApiRateScope = `${ApiRateResource}_${'ip' | 'account'}`;
 
-interface RateLimitRow {
-  attempts: number;
-  expires_at: number;
+interface RateLimitExpiryRow {
+  expires_at: number | null;
 }
 
 export interface ApiRateLimitResult {
@@ -32,47 +28,49 @@ function resourceLimit(resource: ApiRateResource): number {
   }
 }
 
-async function consume(
-  database: D1Database,
-  scope: ApiRateScope,
-  identifier: string,
-  limit: number,
-  nowSeconds: number,
-): Promise<ApiRateLimitResult> {
-  const keyHash = await hashIdentifier(`api-rate-limit:${scope}:${identifier}`);
-  const expiresAt = nowSeconds + API_RATE_LIMIT_WINDOW_SECONDS;
-  const row = await database
-    .prepare(
-      `INSERT INTO api_rate_limits
-         (scope, key_hash, attempts, window_started_at, expires_at)
-       VALUES (?, ?, 1, ?, ?)
-       ON CONFLICT (scope, key_hash) DO UPDATE SET
-         attempts = CASE
-           WHEN api_rate_limits.expires_at <= excluded.window_started_at THEN 1
-           ELSE MIN(api_rate_limits.attempts + 1, ?)
-         END,
-         window_started_at = CASE
-           WHEN api_rate_limits.expires_at <= excluded.window_started_at
-             THEN excluded.window_started_at
-           ELSE api_rate_limits.window_started_at
-         END,
-         expires_at = CASE
-           WHEN api_rate_limits.expires_at <= excluded.window_started_at
-             THEN excluded.expires_at
-           ELSE api_rate_limits.expires_at
-         END
-       RETURNING attempts, expires_at`,
-    )
-    .bind(scope, keyHash, nowSeconds, expiresAt, RATE_LIMIT_ROW_CAP)
-    .first<RateLimitRow>();
-  if (!row) throw new Error('API rate limit update returned no row');
-  return {
-    allowed: row.attempts <= limit,
-    retryAfterSeconds: Math.max(1, row.expires_at - nowSeconds),
-  };
+function isExhaustedError(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)).includes(
+    'api_rate_limit_exhausted',
+  );
 }
 
-/** Both durable gates are consumed; raw account IDs and client addresses are never persisted. */
+async function maximumExpiry(
+  database: D1Database,
+  resource: ApiRateResource,
+  accountKeyHash: string,
+  ipKeyHash: string,
+  limit: number,
+  nowSeconds: number,
+  exhaustedOnly: boolean,
+): Promise<number | null> {
+  const row = await database
+    .prepare(
+      `SELECT MAX(expires_at) AS expires_at
+       FROM api_rate_limits
+       WHERE expires_at > ?
+         AND (
+           (scope = ? AND key_hash = ?${exhaustedOnly ? ' AND attempts >= ?' : ''})
+           OR (scope = ? AND key_hash = ?${exhaustedOnly ? ' AND attempts >= ?' : ''})
+         )`,
+    )
+    .bind(
+      nowSeconds,
+      `${resource}_account`,
+      accountKeyHash,
+      ...(exhaustedOnly ? [limit] : []),
+      `${resource}_ip`,
+      ipKeyHash,
+      ...(exhaustedOnly ? [limit] : []),
+    )
+    .first<RateLimitExpiryRow>();
+  return typeof row?.expires_at === 'number' ? row.expires_at : null;
+}
+
+/**
+ * Makes one D1-serialized decision for both hashed dimensions. The 0006 trigger aborts before either
+ * counter changes when one gate is exhausted; otherwise that same INSERT charges both, resets expired
+ * windows, performs bounded cleanup, and removes its temporary attempt row.
+ */
 export async function consumeApiRateLimits(
   database: D1Database,
   resource: ApiRateResource,
@@ -81,25 +79,53 @@ export async function consumeApiRateLimits(
   nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<ApiRateLimitResult> {
   const limit = resourceLimit(resource);
-  const [account, ip] = await Promise.all([
-    consume(database, `${resource}_account`, accountId, limit, nowSeconds),
-    consume(database, `${resource}_ip`, trustedAddress, limit, nowSeconds),
+  const [accountKeyHash, ipKeyHash] = await Promise.all([
+    hashIdentifier(`api-rate-limit:${resource}_account:${accountId}`),
+    hashIdentifier(`api-rate-limit:${resource}_ip:${trustedAddress}`),
   ]);
+  const expiresAt = nowSeconds + API_RATE_LIMIT_WINDOW_SECONDS;
 
-  await database
-    .prepare(
-      `DELETE FROM api_rate_limits
-       WHERE rowid IN (
-         SELECT rowid FROM api_rate_limits
-         WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
-       )`,
-    )
-    .bind(nowSeconds, EXPIRED_ROW_CLEANUP_LIMIT)
-    .run();
+  try {
+    await database
+      .prepare(
+        `INSERT INTO api_rate_limit_attempts
+           (request_id, resource, account_key_hash, ip_key_hash,
+            attempted_at, expires_at, request_limit)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(crypto.randomUUID(), resource, accountKeyHash, ipKeyHash, nowSeconds, expiresAt, limit)
+      .run();
+  } catch (error) {
+    if (!isExhaustedError(error)) throw error;
+    const exhaustedExpiry = await maximumExpiry(
+      database,
+      resource,
+      accountKeyHash,
+      ipKeyHash,
+      limit,
+      nowSeconds,
+      true,
+    );
+    if (exhaustedExpiry === null) throw error;
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, exhaustedExpiry - nowSeconds),
+    };
+  }
 
+  const activeExpiry = await maximumExpiry(
+    database,
+    resource,
+    accountKeyHash,
+    ipKeyHash,
+    limit,
+    nowSeconds,
+    false,
+  );
+  if (activeExpiry === null) throw new Error('API rate limit charge returned no durable counters');
   return {
-    allowed: account.allowed && ip.allowed,
-    retryAfterSeconds: Math.max(account.retryAfterSeconds, ip.retryAfterSeconds),
+    allowed: true,
+    retryAfterSeconds: Math.max(1, activeExpiry - nowSeconds),
   };
 }
 

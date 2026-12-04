@@ -1,6 +1,6 @@
-import { dev } from '$app/environment';
+import { DEV as dev } from 'esm-env';
 import { clearSessionCookie, resolveSession, sessionCookieName } from '$lib/server/auth/sessions';
-import type { Handle } from '@sveltejs/kit';
+import type { Handle } from '@sveltejs/kit/hooks';
 
 export const handle: Handle = async ({ event, resolve }) => {
   event.locals.user = null;

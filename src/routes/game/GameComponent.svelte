@@ -32,9 +32,11 @@
     } catch (cause) {
       nextGameError =
         cause instanceof GameSaveError
-          ? cause.status === 409
-            ? 'This game changed elsewhere and could not be saved. Reload before starting the next frame.'
-            : 'The completed game could not be saved. Check your connection and try again.'
+          ? cause.code === 'active_game_limit'
+            ? 'This game cannot be reopened while you have five other active games. Complete another game and try again.'
+            : cause.status === 409
+              ? 'This game changed elsewhere and could not be saved. Reload before starting the next frame.'
+              : 'The completed game could not be saved. Check your connection and try again.'
           : 'Could not create the next game. Please return home and try again.';
       startingNext = false;
     }

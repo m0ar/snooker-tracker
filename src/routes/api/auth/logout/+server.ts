@@ -1,4 +1,4 @@
-import { dev } from '$app/environment';
+import { DEV as dev } from 'esm-env';
 import { clearSessionCookie, revokeSession, sessionCookieName } from '$lib/server/auth/sessions';
 import { hasExactKeys, isSameOriginRequest, readJsonObject } from '$lib/server/auth/request';
 import { json, type RequestHandler } from '@sveltejs/kit';

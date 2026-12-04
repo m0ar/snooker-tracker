@@ -54,8 +54,8 @@ verification without clearing the account throttle first. Cloudflare Siteverify 
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Siteverify responses must also be bound to the exact `login` action;
 missing or different actions fail closed. Only a successful password verification clears the
-account counter. Apply all migrations through `0005_creation_security.sql` before deploying these
-handlers.
+account counter. Apply all migrations through `0006_atomic_security_guards.sql` before deploying
+these handlers.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
@@ -118,10 +118,14 @@ are checked against D1 and KV before insertion.
 
 Successful new tracked rows are limited to 10 per creator account and 30 per trusted client address
 per 15-minute fixed window; identifiers are SHA-256 hashes and raw addresses are never stored. A
-creator may have at most five active tracked games. Completed frames free that active capacity.
-Account/address rate exhaustion returns `429` with `Retry-After` and `Cache-Control: no-store`; the
-active cap returns `409`. Missing trusted addresses fail closed. These D1 controls cover custom and
-`pages.dev` hostnames independently of optional WAF rules.
+creator may have at most five active tracked games. Completed frames free that active capacity, but
+migration `0006_atomic_security_guards.sql` reacquires it with a durable serialized trigger before an
+undo may reactivate a completed row. Creation and reactivation therefore cannot race above five.
+Account/address rate exhaustion returns `429` with `Retry-After` for the latest-expiring exhausted
+gate and `Cache-Control: no-store`; either active-cap guard returns `409`. The same migration enforces
+canonical lowercase UUID-v4 creation keys on direct inserts and updates while retaining historical
+null keys. Missing trusted addresses fail closed. These D1 controls cover custom and `pages.dev`
+hostnames independently of optional WAF rules.
 
 Every submitted event history is structurally checked and replayed through the server-safe snooker
 state machine. Replay enforces contiguous sequence and timestamp order, the legal actor and ball,
@@ -157,8 +161,13 @@ selection adds that player's career summary and an unordered head-to-head compar
 there uses normal internal routing, so an active tracked frame is saved before the route changes.
 Usernames and career metrics are discoverable only to authenticated users. Search and statistics
 are each bounded by D1-backed account and trusted-address limits of 120 requests per 15-minute
-fixed window and return `429`/`Retry-After`/`Cache-Control: no-store` when exhausted. Personalized
-statistics and search responses always use `Cache-Control: no-store`.
+fixed window and return `429`/`Retry-After`/`Cache-Control: no-store` when exhausted. Migration
+`0006_atomic_security_guards.sql` makes one serialized D1 decision for both hashed dimensions: an
+exhausted gate aborts before the other can be created or changed, while an allowed request charges
+both and removes its temporary attempt row in the same statement. Expired windows reset, cleanup is
+bounded, and simultaneous exhaustion reports the later expiry. The 30-request legacy-read gates use
+the same atomic mechanism. Personalized statistics and search responses always use
+`Cache-Control: no-store`.
 
 Statistics include only authoritative `tracked_games` rows whose status is `completed` and whose
 queryable result columns are internally consistent. Active frames, anonymous/legacy KV links, and

@@ -198,17 +198,23 @@ export async function insertTrackedGame(
 
 export async function getCreationRetryAfter(
   database: D1Database,
-  scope: 'ip' | 'account',
-  keyHash: string,
+  ipKeyHash: string,
+  accountKeyHash: string,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<number> {
+  // A trigger reports the first failed guard, but both dimensions can already be exhausted. Honor
+  // whichever currently exhausted fixed window ends later rather than depending on trigger order.
   const row = await primary(database)
     .prepare(
-      `SELECT expires_at FROM tracked_game_creation_limits
-       WHERE scope = ? AND key_hash = ? AND expires_at > ?`,
+      `SELECT MAX(expires_at) AS expires_at
+       FROM tracked_game_creation_limits
+       WHERE expires_at > ? AND (
+         (scope = 'ip' AND key_hash = ? AND attempts >= 30)
+         OR (scope = 'account' AND key_hash = ? AND attempts >= 10)
+       )`,
     )
-    .bind(scope, keyHash, nowSeconds)
-    .first<{ expires_at: number }>();
+    .bind(nowSeconds, ipKeyHash, accountKeyHash)
+    .first<{ expires_at: number | null }>();
   return Math.max(1, (row?.expires_at ?? nowSeconds + 1) - nowSeconds);
 }
 

@@ -4,6 +4,7 @@ export class GameSaveError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -24,11 +25,13 @@ export const writeRemoteState = async (state: PersistedGame): Promise<number | u
   const payload = (await response.json().catch(() => null)) as {
     revision?: unknown;
     error?: unknown;
+    code?: unknown;
   } | null;
   if (!response.ok) {
     throw new GameSaveError(
       typeof payload?.error === 'string' ? payload.error : 'Game state could not be saved',
       response.status,
+      typeof payload?.code === 'string' ? payload.code : undefined,
     );
   }
 
