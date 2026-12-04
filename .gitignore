@@ -5,6 +5,7 @@ node_modules
 .output
 .vercel
 /.svelte-kit
+/.wrangler
 /build
 
 # OS
