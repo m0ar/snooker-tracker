@@ -5,8 +5,8 @@ import {
   ActiveGameSaveCoordinator,
   canonicalizeNavigationDestination,
   createNavigationSaveGuard,
+  createPopstateRestorationLatch,
   runAfterActiveGameSave,
-  waitForPopstateLocation,
   type NavigationAttempt,
   type NavigationIntent,
   type NavigationSaveGuard,
@@ -288,12 +288,15 @@ describe('active tracked-game transition coordination', () => {
     const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
     coordinator.register(store);
     const origin = 'https://snooker.example';
-    const entries = [`${origin}/target`, `${origin}/middle`, `${origin}/source`];
+    // Entries 0 and 2 deliberately have the same URL but are distinct history cursors.
+    const entries = [`${origin}/same`, `${origin}/middle`, `${origin}/same`];
     let cursor = 2;
     const popstateListeners = new Set<() => void>();
     const traversals: number[] = [];
+    const replayStartedAtCursors: number[] = [];
     const replayComplete = deferred<void>();
     const compensation = deferred<void>();
+    let listenerCountAtCancel = 0;
     const historyTarget = {
       location: {
         get href() {
@@ -325,6 +328,7 @@ describe('active tracked-game transition coordination', () => {
       }, 0);
     };
     const resume = vi.fn(async (intent: NavigationIntent) => {
+      replayStartedAtCursors.push(cursor);
       traverse(intent.delta!, true);
     });
     const onError = vi.fn();
@@ -332,8 +336,8 @@ describe('active tracked-game transition coordination', () => {
       canonicalizeNavigationDestination(destination, entries[cursor]);
     const guard = createNavigationSaveGuard(coordinator, resume, onError, {
       canonicalizeDestination: canonicalize,
-      waitForPopstateRestore: (intent, signal) =>
-        waitForPopstateLocation(intent.source, signal, historyTarget, canonicalize, 1_000),
+      createPopstateRestoreLatch: (intent, signal) =>
+        createPopstateRestorationLatch(intent.source, signal, historyTarget, canonicalize, 1_000),
     });
 
     // The browser reaches the target before SvelteKit offers the cancellable popstate navigation.
@@ -343,13 +347,20 @@ describe('active tracked-game transition coordination', () => {
       source: entries[2],
       delta: -2,
       cancel: vi.fn(() => {
+        listenerCountAtCancel = popstateListeners.size;
+        // Simulate listeners later in the currently-dispatching original popstate.
+        for (const listener of [...popstateListeners]) listener();
         void compensation.promise.then(() => traverse(2, false));
       }),
     });
     guard.handle(original);
+    // Even after the latch arms, URL equality at the original target cannot replay traversal.
+    await Promise.resolve();
     await tick();
     expect(original.cancel).toHaveBeenCalledOnce();
+    expect(listenerCountAtCancel).toBe(1);
     expect(resume).not.toHaveBeenCalled();
+    expect(traversals).toEqual([]);
     expect(cursor).toBe(0);
     expect(store.isMutationLocked()).toBe(true);
 
@@ -358,10 +369,11 @@ describe('active tracked-game transition coordination', () => {
     await tick();
     await tick();
     expect(traversals).toEqual([2, -2]);
+    expect(replayStartedAtCursors).toEqual([2]);
     expect(resume).toHaveBeenCalledWith({
       type: 'popstate',
-      source: '/source',
-      destination: '/target',
+      source: '/same',
+      destination: '/same',
       delta: -2,
     });
     expect(cursor).toBe(0);
@@ -372,6 +384,122 @@ describe('active tracked-game transition coordination', () => {
     await tick();
     expect(onError).not.toHaveBeenCalled();
     expect(store.isMutationLocked()).toBe(false);
+  });
+
+  it('times out the authoritative restoration latch, cleans it up, reports once, and unlocks', async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new ActiveGameSaveCoordinator();
+      const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+      coordinator.register(store);
+      const listeners = new Set<() => void>();
+      const target = {
+        location: { href: 'https://snooker.example/target' },
+        addEventListener: (_type: 'popstate', listener: () => void) => void listeners.add(listener),
+        removeEventListener: (_type: 'popstate', listener: () => void) =>
+          void listeners.delete(listener),
+      };
+      const resume = vi.fn(async () => undefined);
+      const onError = vi.fn();
+      const guard = createNavigationSaveGuard(coordinator, resume, onError, {
+        createPopstateRestoreLatch: (intent, signal) =>
+          createPopstateRestorationLatch(intent.source, signal, target, undefined, 25),
+      });
+
+      guard.handle(internalAttempt('/target', { type: 'popstate', source: '/source', delta: -1 }));
+      expect(listeners.size).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(store.isMutationLocked()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(25);
+      await Promise.resolve();
+      expect(listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(resume).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledOnce();
+      expect(store.isMutationLocked()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts a superseded restoration latch without surfacing stale failure or retaining a lock', async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new ActiveGameSaveCoordinator();
+      const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+      coordinator.register(store);
+      const listeners = new Set<() => void>();
+      const target = {
+        location: { href: 'https://snooker.example/a' },
+        addEventListener: (_type: 'popstate', listener: () => void) => void listeners.add(listener),
+        removeEventListener: (_type: 'popstate', listener: () => void) =>
+          void listeners.delete(listener),
+      };
+      const onError = vi.fn();
+      const resume = vi.fn(async (intent: NavigationIntent) => {
+        guarded.handle({
+          type: 'goto',
+          source: '/source',
+          destination: intent.destination,
+          willUnload: false,
+          cancel: vi.fn(),
+          complete: Promise.resolve(),
+        });
+      });
+      const guarded = createNavigationSaveGuard(coordinator, resume, onError, {
+        createPopstateRestoreLatch: (intent, signal) =>
+          createPopstateRestorationLatch(intent.source, signal, target, undefined, 60_000),
+      });
+
+      guarded.handle(internalAttempt('/a', { type: 'popstate', source: '/source', delta: -1 }));
+      expect(listeners.size).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      guarded.handle(internalAttempt('/b', { type: 'goto' }));
+      expect(listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Observe the replay on this guard rather than the harness guard.
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+      expect(resume).toHaveBeenCalledWith({ type: 'goto', destination: '/b' });
+      expect(onError).not.toHaveBeenCalled();
+      expect(store.isMutationLocked()).toBe(false);
+      guarded.unregister();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('unregisters an armed restoration latch and releases coordination without an error', async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new ActiveGameSaveCoordinator();
+      const store = createSnookerStore(game, undefined, { saveState: vi.fn() });
+      coordinator.register(store);
+      const listeners = new Set<() => void>();
+      const target = {
+        location: { href: 'https://snooker.example/target' },
+        addEventListener: (_type: 'popstate', listener: () => void) => void listeners.add(listener),
+        removeEventListener: (_type: 'popstate', listener: () => void) =>
+          void listeners.delete(listener),
+      };
+      const onError = vi.fn();
+      const guard = createNavigationSaveGuard(coordinator, vi.fn(), onError, {
+        createPopstateRestoreLatch: (intent, signal) =>
+          createPopstateRestorationLatch(intent.source, signal, target, undefined, 60_000),
+      });
+
+      guard.handle(internalAttempt('/target', { type: 'popstate', source: '/source', delta: -1 }));
+      expect(store.isMutationLocked()).toBe(true);
+      guard.unregister();
+      expect(listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      for (let index = 0; index < 10; index += 1) await Promise.resolve();
+      expect(onError).not.toHaveBeenCalled();
+      expect(store.isMutationLocked()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(['resolve', 'reject'] as const)(

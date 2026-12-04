@@ -1,12 +1,12 @@
 <script lang="ts">
   import { beforeNavigate, goto, invalidateAll } from '$app/navigation';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     activeGameSave,
     canonicalizeNavigationDestination,
     createNavigationSaveGuard,
+    createPopstateRestorationLatch,
     runAfterActiveGameSave,
-    waitForPopstateLocation,
   } from '$lib/active-game-save';
   import '../app.css';
 
@@ -32,10 +32,12 @@
     },
     {
       canonicalizeDestination,
-      waitForPopstateRestore: (intent, signal) =>
-        waitForPopstateLocation(intent.source, signal, window, canonicalizeDestination),
+      createPopstateRestoreLatch: (intent, signal) =>
+        createPopstateRestorationLatch(intent.source, signal, window, canonicalizeDestination),
     },
   );
+
+  onDestroy(navigationGuard.unregister);
 
   beforeNavigate((navigation) => {
     navigationGuard.handle({
