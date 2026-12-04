@@ -387,9 +387,10 @@ async function addCompletedStatisticsGame(input: {
         revision, status, created_at, updated_at,
         player_one_score, player_two_score, winner_slot, winner_id,
         player_one_longest_pot_chain, player_two_longest_pot_chain,
-        player_one_highest_break, player_two_highest_break, completed_at
+        player_one_highest_break, player_two_highest_break, completed_at,
+        creation_key, creation_ip_hash, creation_account_hash
       ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', ?, 1, 'completed', 1, 2,
-        ?, ?, ?, ?, ?, ?, ?, ?, 2)`,
+        ?, ?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?)`,
     )
     .bind(
       input.gameId,
@@ -409,6 +410,9 @@ async function addCompletedStatisticsGame(input: {
       input.potChains[1],
       input.highestBreaks[0],
       input.highestBreaks[1],
+      crypto.randomUUID(),
+      'a'.repeat(64),
+      'b'.repeat(64),
     )
     .run();
 }
@@ -423,10 +427,20 @@ async function addActiveStatisticsGame(
       `INSERT INTO tracked_games (
         game_id, creator_id, player_one_id, player_one_username,
         player_two_id, player_two_username, events_json, state_json,
-        revision, status, created_at, updated_at
-      ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', '{"isOver":false}', 0, 'active', 1, 1)`,
+        revision, status, created_at, updated_at,
+        creation_key, creation_ip_hash, creation_account_hash
+      ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', '{"isOver":false}', 0, 'active', 1, 1,
+        ?, ?, ?)`,
     )
-    .bind(gameId, playerOneId, playerOneId, playerTwoId)
+    .bind(
+      gameId,
+      playerOneId,
+      playerOneId,
+      playerTwoId,
+      crypto.randomUUID(),
+      'c'.repeat(64),
+      'd'.repeat(64),
+    )
     .run();
 }
 
@@ -552,6 +566,7 @@ beforeAll(async () => {
     '../../../../migrations/0004_completed_game_results.sql',
     '../../../../migrations/0005_creation_security.sql',
     '../../../../migrations/0006_atomic_security_guards.sql',
+    '../../../../migrations/0007_required_creation_keys.sql',
   ]) {
     await applyMigration(database, migration);
   }
@@ -1651,6 +1666,93 @@ describe('safe user discovery and tracked games', () => {
     expect(active?.count).toBe(5);
   });
 
+  it('preserves a historical null creation key through 0007 and permits gameplay updates', async () => {
+    const migrationMiniflare = createTestMiniflare('creation-key-migration-tests');
+    const migrationDatabase = new MiniflareD1(migrationMiniflare);
+    try {
+      for (const migration of [
+        '../../../../migrations/0001_auth.sql',
+        '../../../../migrations/0002_auth_rate_limits.sql',
+        '../../../../migrations/0003_tracked_games.sql',
+        '../../../../migrations/0004_completed_game_results.sql',
+        '../../../../migrations/0005_creation_security.sql',
+        '../../../../migrations/0006_atomic_security_guards.sql',
+      ]) {
+        await applyMigration(migrationDatabase, migration);
+      }
+      for (const [id, username] of [
+        ['creator-id', 'Creator'],
+        ['opponent-id', 'Opponent'],
+      ]) {
+        await migrationDatabase
+          .prepare(
+            `INSERT INTO users (
+               id, username, normalized_username, password_hash, password_salt,
+               password_iterations, password_algorithm, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
+          )
+          .bind(
+            id,
+            username,
+            username.toLowerCase(),
+            passwordRecord.passwordHash,
+            passwordRecord.passwordSalt,
+            passwordRecord.passwordIterations,
+            passwordRecord.passwordAlgorithm,
+          )
+          .run();
+      }
+      await migrationDatabase
+        .prepare(
+          `INSERT INTO tracked_games (
+             game_id, creator_id, player_one_id, player_one_username,
+             player_two_id, player_two_username, events_json, state_json,
+             revision, status, created_at, updated_at, creation_key,
+             creation_ip_hash, creation_account_hash
+           ) VALUES ('historical-null-key', 'creator-id', 'creator-id', 'Creator',
+             'opponent-id', 'Opponent', '[]', ?, 0, 'active', 1000, 1000, NULL, NULL, NULL)`,
+        )
+        .bind(JSON.stringify(createInitialState()))
+        .run();
+
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0007_required_creation_keys.sql',
+      );
+      expect(
+        await migrationDatabase
+          .prepare(
+            `SELECT creation_key, status, revision
+             FROM tracked_games WHERE game_id = 'historical-null-key'`,
+          )
+          .first(),
+      ).toEqual({ creation_key: null, status: 'active', revision: 0 });
+
+      const events: import('$lib/types').GameEvent[] = [];
+      appendGameEvent(events, { type: 'POT', player: 0, color: 'red', points: 1 });
+      const replayed = replayGameEvents(events);
+      if (!replayed.ok) throw new Error('Expected legal gameplay fixture');
+      await migrationDatabase
+        .prepare(
+          `UPDATE tracked_games
+           SET events_json = ?, state_json = ?, status = 'active', revision = 1, updated_at = 2000
+           WHERE game_id = 'historical-null-key'`,
+        )
+        .bind(JSON.stringify(events), JSON.stringify(replayed.state))
+        .run();
+      expect(
+        await migrationDatabase
+          .prepare(
+            `SELECT creation_key, status, revision
+             FROM tracked_games WHERE game_id = 'historical-null-key'`,
+          )
+          .first(),
+      ).toEqual({ creation_key: null, status: 'active', revision: 1 });
+    } finally {
+      await migrationMiniflare.dispose();
+    }
+  });
+
   it('enforces canonical UUID-v4 creation keys for direct D1 inserts and updates', async () => {
     await addUser('Creator', 'creator-id');
     await addUser('Opponent', 'opponent-id');
@@ -1685,13 +1787,15 @@ describe('safe user discovery and tracked games', () => {
 
     const validKey = '00000000-0000-4000-8000-000000000001';
     await expect(insertDirectly('valid-key', validKey)).resolves.toBeDefined();
-    await expect(insertDirectly('null-key', null)).resolves.toBeDefined();
-    await expect(
-      database
-        .prepare(`UPDATE tracked_games SET creation_key = ? WHERE game_id = 'valid-key'`)
-        .bind('00000000-0000-4000-C000-000000000001')
-        .run(),
-    ).rejects.toThrow('invalid_creation_key');
+    await expect(insertDirectly('null-key', null)).rejects.toThrow('invalid_creation_key');
+    for (const replacement of [null, '00000000-0000-4000-C000-000000000001']) {
+      await expect(
+        database
+          .prepare(`UPDATE tracked_games SET creation_key = ? WHERE game_id = 'valid-key'`)
+          .bind(replacement)
+          .run(),
+      ).rejects.toThrow('invalid_creation_key');
+    }
     expect(
       await database
         .prepare(`SELECT creation_key FROM tracked_games WHERE game_id = 'valid-key'`)
@@ -1996,6 +2100,10 @@ describe('safe user discovery and tracked games', () => {
       await applyMigration(
         migrationDatabase,
         '../../../../migrations/0006_atomic_security_guards.sql',
+      );
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0007_required_creation_keys.sql',
       );
       const row = await migrationDatabase
         .prepare(
@@ -2588,11 +2696,15 @@ describe('real D1 player statistics', () => {
           revision, status, created_at, updated_at,
           player_one_score, player_two_score, winner_slot, winner_id,
           player_one_longest_pot_chain, player_two_longest_pot_chain,
-          player_one_highest_break, player_two_highest_break, completed_at
+          player_one_highest_break, player_two_highest_break, completed_at,
+          creation_key, creation_ip_hash, creation_account_hash
         ) VALUES (
           'inconsistent', 'alice-id', 'alice-id', 'Alice', 'bob-id', 'Bob', '[]',
           '{"isOver":true,"winner":0,"scores":[999,1]}', 1, 'completed', 1, 2,
-          10, 1, 0, 'alice-id', 1, 1, 10, 1, 2
+          10, 1, 0, 'alice-id', 1, 1, 10, 1, 2,
+          '00000000-0000-4000-8000-000000000099',
+          'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+          'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
         )
       `),
       database.prepare('PRAGMA ignore_check_constraints = OFF'),

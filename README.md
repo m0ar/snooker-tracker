@@ -54,7 +54,7 @@ verification without clearing the account throttle first. Cloudflare Siteverify 
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Siteverify responses must also be bound to the exact `login` action;
 missing or different actions fail closed. Only a successful password verification clears the
-account counter. Apply all migrations through `0006_atomic_security_guards.sql` before deploying
+account counter. Apply all migrations through `0007_required_creation_keys.sql` before deploying
 these handlers.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
@@ -122,10 +122,12 @@ creator may have at most five active tracked games. Completed frames free that a
 migration `0006_atomic_security_guards.sql` reacquires it with a durable serialized trigger before an
 undo may reactivate a completed row. Creation and reactivation therefore cannot race above five.
 Account/address rate exhaustion returns `429` with `Retry-After` for the latest-expiring exhausted
-gate and `Cache-Control: no-store`; either active-cap guard returns `409`. The same migration enforces
-canonical lowercase UUID-v4 creation keys on direct inserts and updates while retaining historical
-null keys. Missing trusted addresses fail closed. These D1 controls cover custom and `pages.dev`
-hostnames independently of optional WAF rules.
+gate and `Cache-Control: no-store`; either active-cap guard returns `409`. Migration
+`0007_required_creation_keys.sql` requires canonical lowercase UUID-v4 creation keys on every new
+tracked row and on any explicit key update. Historical null keys remain compatible because the
+triggers are not retroactive and gameplay updates do not write `creation_key`. Missing trusted
+addresses fail closed. These D1 controls cover custom and `pages.dev` hostnames independently of
+optional WAF rules.
 
 Every submitted event history is structurally checked and replayed through the server-safe snooker
 state machine. Replay enforces contiguous sequence and timestamp order, the legal actor and ball,
