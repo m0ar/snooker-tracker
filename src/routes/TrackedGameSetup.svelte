@@ -9,6 +9,7 @@
   let searchError = $state('');
   let creating = $state(false);
   let createError = $state('');
+  let creationAttempt = $state<{ opponentId: string; idempotencyKey: string } | null>(null);
 
   async function search(event: SubmitEvent) {
     event.preventDefault();
@@ -38,14 +39,18 @@
     if (!selected) return;
     creating = true;
     createError = '';
+    if (!creationAttempt || creationAttempt.opponentId !== selected.id) {
+      creationAttempt = { opponentId: selected.id, idempotencyKey: crypto.randomUUID() };
+    }
     try {
       const response = await fetch('/api/game', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ opponentId: selected.id }),
+        body: JSON.stringify(creationAttempt),
       });
       const payload = (await response.json().catch(() => null)) as { gameId?: string } | null;
       if (!response.ok || !payload?.gameId) throw new Error('creation failed');
+      creationAttempt = null;
       await goto(`/game/${encodeURIComponent(payload.gameId)}`);
     } catch {
       createError = 'Could not create the tracked game. Please try again.';

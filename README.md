@@ -2,7 +2,7 @@
 
 Your snooker game companion, tracking scores and compiling performance metrics to help you get better!
 
-Built as a progressive web app using Svelte/SvelteKit on Cloudflare Pages and Workers. D1 is authoritative for registered-player game state and future history; KV is retained only for legacy anonymous game links.
+Built as a progressive web app using Svelte/SvelteKit on Cloudflare Pages and Workers. D1 is authoritative for registered-player game state and history; KV is retained only as authenticated, read-only compatibility data for old links.
 
 ## Developing 🧑‍💻
 
@@ -27,9 +27,8 @@ npx wrangler d1 migrations apply snooker-history --remote
 
 No local Wrangler binding is committed because the database ID is created by Terraform;
 a static duplicate would drift from the Pages deployment. Consequently, the default
-adapter-based local server renders public pages anonymously and auth registration/login
-return `503` until a D1 platform binding is supplied. A missing or temporarily unavailable
-binding never prevents anonymous game pages from rendering.
+adapter-based local server renders public pages anonymously and D1-backed authentication, game
+setup, legacy lookup, search, and statistics return `503` until a platform binding is supplied.
 
 Passwords use a random 16-byte salt and PBKDF2-HMAC-SHA-256 with 600,000 iterations and
 a 256-bit derived key. Sessions use 256-bit random browser tokens; only SHA-256 token
@@ -53,8 +52,10 @@ retry still consumes the hard client-address gate. A valid token is bound to the
 client address during server-side Cloudflare Siteverify validation and permits one password
 verification without clearing the account throttle first. Cloudflare Siteverify enforces the
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
-another password attempt. Only a successful password verification clears the account counter.
-Apply all migrations through `0004_completed_game_results.sql` before deploying these handlers.
+another password attempt. Siteverify responses must also be bound to the exact `login` action;
+missing or different actions fail closed. Only a successful password verification clears the
+account counter. Apply all migrations through `0005_creation_security.sql` before deploying these
+handlers.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
@@ -86,7 +87,7 @@ revision. Creator/participant and status indexes support later history work, but
 aggregation is performed yet.
 
 Only the creator may write scoring events; the other participant and anonymous visitors have
-read-only access. Updates are a single compare-and-swap (`UPDATE ... WHERE game_id = ? AND
+read-only access to high-entropy tracked URLs. Updates are a single compare-and-swap (`UPDATE ... WHERE game_id = ? AND
 creator_id = ? AND revision = ?`) and return the newly acknowledged revision. D1 writes use its
 primary semantics, while authoritative reads and failed-CAS classification request a
 `first-primary` session when the runtime supports D1 sessions. This deliberately avoids replica
@@ -97,13 +98,30 @@ internal navigation and logout are deferred until that revision is saved; failur
 the game and signed in. Browser unloads and external navigation use the standard unsaved-page
 confirmation because they cannot reliably await an asynchronous write.
 
-KV remains only the compatibility store for anonymous links. On every request D1 is checked first;
-a KV value is interpreted as legacy by taking only its event log and the requested KV key. Any
-forged creator, participant, or revision fields in a pre-cutover KV value are discarded and never
-confer provenance or history eligibility. Likewise, a request containing tracking metadata cannot
-create or update a missing D1 row. Tracked IDs are generated server-side and checked against both
-D1 and KV before insertion. Existing tracked-looking KV documents from the unreleased pre-cutover
-implementation are intentionally treated as unverified legacy data and are not migrated.
+KV is compatibility data, not authority. Every legacy read requires an authenticated session, a
+trusted platform client address, and both account and address D1 limits (30 attempts per 15-minute
+fixed window). This applies to old low-entropy mnemonic IDs: possession of an ID is no longer read
+or write authorization. A KV value is interpreted by taking only its event log and requested key;
+forged creator, participant, or revision fields are discarded. Legacy data remains visible as a
+sanitized Player 1/Player 2 frame, but the UI is read-only. All legacy/untracked POSTs—including an
+arbitrary unused key—return `410`; no public endpoint writes KV or creates a missing D1 row. `/game`
+without a server-created ID redirects to authenticated setup, and clients no longer generate
+mnemonic IDs. Existing KV documents are not migrated or deleted.
+
+Migration `0005_creation_security.sql` adds nullable creation metadata, a partial unique index on
+`(creator_id, creation_key)`, durable hashed creation/read counters, and transactional creation
+guards. New creation keys are UUID v4 values generated once per UI attempt and reused after network
+failure. The same creator/key/opponent returns the original game ID and status; changing the
+opponent conflicts. Concurrent duplicates converge through the unique index and do not add a row or
+counter charge. Keys are never returned in game DTOs. Tracked IDs remain server-generated UUIDs and
+are checked against D1 and KV before insertion.
+
+Successful new tracked rows are limited to 10 per creator account and 30 per trusted client address
+per 15-minute fixed window; identifiers are SHA-256 hashes and raw addresses are never stored. A
+creator may have at most five active tracked games. Completed frames free that active capacity.
+Account/address rate exhaustion returns `429` with `Retry-After` and `Cache-Control: no-store`; the
+active cap returns `409`. Missing trusted addresses fail closed. These D1 controls cover custom and
+`pages.dev` hostnames independently of optional WAF rules.
 
 Every submitted event history is structurally checked and replayed through the server-safe snooker
 state machine. Replay enforces contiguous sequence and timestamp order, the legal actor and ball,
@@ -137,7 +155,10 @@ Signed-in players can open **Stats** from the main navigation. The page always s
 summary and reuses the bounded registered-username prefix search to select a different player. A
 selection adds that player's career summary and an unordered head-to-head comparison. Navigating
 there uses normal internal routing, so an active tracked frame is saved before the route changes.
-Personalized statistics and search responses use `Cache-Control: no-store`.
+Usernames and career metrics are discoverable only to authenticated users. Search and statistics
+are each bounded by D1-backed account and trusted-address limits of 120 requests per 15-minute
+fixed window and return `429`/`Retry-After`/`Cache-Control: no-store` when exhausted. Personalized
+statistics and search responses always use `Cache-Control: no-store`.
 
 Statistics include only authoritative `tracked_games` rows whose status is `completed` and whose
 queryable result columns are internally consistent. Active frames, anonymous/legacy KV links, and
@@ -157,6 +178,9 @@ regardless of which participant slot each player occupied or who created the fra
 `opponent` user ID returns both career summaries plus their head-to-head totals. The contract sends
 integer games/wins rather than a floating-point ratio so clients can format the rate consistently;
 user objects contain only ID and username.
+
+Production Vite builds do not emit public browser or server source maps; local development and test
+diagnostics remain enabled.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview

@@ -1,12 +1,17 @@
 <script lang="ts">
   import type { Player } from '$lib/types';
 
-  const { playerId, name, isPlaying, score } = $props<{
+  const {
+    playerId,
+    name,
+    isPlaying,
+    score,
+  }: {
     playerId: Player;
     name?: string;
     isPlaying: boolean;
     score: number;
-  }>();
+  } = $props();
 </script>
 
 <div

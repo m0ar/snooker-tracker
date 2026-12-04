@@ -72,10 +72,13 @@ describe('Turnstile challenge verification', () => {
     expect(isValidChallengeToken('x'.repeat(TURNSTILE_TOKEN_MAX_LENGTH + 1))).toBe(false);
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ success: true, hostname: 'snooker.example' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify({ success: true, hostname: 'snooker.example', action: 'login' }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
     );
     await expect(
       verifyTurnstileChallenge({
@@ -94,9 +97,30 @@ describe('Turnstile challenge verification', () => {
     expect(fields.get('secret')).toBe('server-secret');
   });
 
+  it('rejects missing or wrong Siteverify actions', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    for (const action of [undefined, 'register']) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, hostname: 'snooker.example', action }), {
+          status: 200,
+        }),
+      );
+      await expect(
+        verifyTurnstileChallenge({
+          token: 'token',
+          secret: 'server-secret',
+          remoteAddress: '203.0.113.51',
+          expectedHostname: 'snooker.example',
+        }),
+      ).resolves.toBe(false);
+    }
+  });
+
   it('fails closed on hostname mismatch and Siteverify network errors', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: true, hostname: 'other.example' }), { status: 200 }),
+      new Response(JSON.stringify({ success: true, hostname: 'other.example', action: 'login' }), {
+        status: 200,
+      }),
     );
     await expect(
       verifyTurnstileChallenge({

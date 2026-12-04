@@ -8,25 +8,29 @@
     playerNames,
     onUndo,
     undoDisabled = false,
-  } = $props<{
+    showUndo = true,
+  }: {
     events: GameEvent[];
     playerNames?: PlayerNames;
     onUndo: () => void;
     undoDisabled?: boolean;
-  }>();
+    showUndo?: boolean;
+  } = $props();
 </script>
 
 <div class="mt-4 rounded border">
   <div class="flex items-center justify-between border-b bg-gray-50 p-2 text-sm font-medium">
     <span>Recent Events</span>
-    <button
-      class="p-1 text-gray-500 hover:text-gray-700 disabled:text-gray-300"
-      onclick={onUndo}
-      disabled={events.length === 0 || undoDisabled}
-      title="Undo last action"
-    >
-      <Undo size={16} />
-    </button>
+    {#if showUndo}
+      <button
+        class="p-1 text-gray-500 hover:text-gray-700 disabled:text-gray-300"
+        onclick={onUndo}
+        disabled={events.length === 0 || undoDisabled}
+        title="Undo last action"
+      >
+        <Undo size={16} />
+      </button>
+    {/if}
   </div>
   <div class="scrollbar-hide h-32 overflow-y-auto">
     <div class="flex flex-col-reverse divide-y">

@@ -9,14 +9,16 @@
     onUndo,
     onNewGame,
     actionsDisabled = false,
-  } = $props<{
+    showActions = true,
+  }: {
     game: GameState;
     events: GameEvent[];
     playerNames?: PlayerNames;
     onUndo: () => void;
     onNewGame: () => void | Promise<void>;
     actionsDisabled?: boolean;
-  }>();
+    showActions?: boolean;
+  } = $props();
 
   const scoreBreakdown = $derived(calculateScoreBreakdown(events));
 </script>
@@ -112,15 +114,15 @@
           <div class="grid grid-cols-1 gap-2 text-xs">
             <div class="flex justify-between rounded bg-gray-50 px-2 py-1">
               <span class="text-gray-600">Highest:</span>
-              <span class="font-mono font-semibold text-gray-800"
-                >{game.highestBreaks?.[player] ?? 'N/A'}</span
-              >
+              <span class="font-mono font-semibold text-gray-800">
+                {game.highestBreaks?.[player] ?? 'N/A'}
+              </span>
             </div>
             <div class="flex justify-between rounded bg-gray-50 px-2 py-1">
               <span class="text-gray-600">Longest:</span>
-              <span class="font-mono font-semibold text-gray-800"
-                >{game.longestBreaks?.[player] ?? 'N/A'}</span
-              >
+              <span class="font-mono font-semibold text-gray-800">
+                {game.longestBreaks?.[player] ?? 'N/A'}
+              </span>
             </div>
           </div>
         </div>
@@ -128,20 +130,22 @@
     {/each}
   </div>
 
-  <div class="mt-4 flex gap-2">
-    <button
-      class="flex-1 transform rounded bg-gray-500 px-4 py-3 font-bold text-white shadow-lg transition-all hover:scale-105 hover:bg-gray-600"
-      onclick={onUndo}
-      disabled={events.length === 0 || actionsDisabled}
-    >
-      Undo Last Action
-    </button>
-    <button
-      class="flex-1 transform rounded bg-green-500 px-4 py-3 font-bold text-white shadow-lg transition-all hover:scale-105 hover:bg-green-600"
-      onclick={onNewGame}
-      disabled={actionsDisabled}
-    >
-      Start New Game
-    </button>
-  </div>
+  {#if showActions}
+    <div class="mt-4 flex gap-2">
+      <button
+        class="flex-1 transform rounded bg-gray-500 px-4 py-3 font-bold text-white shadow-lg transition-all hover:scale-105 hover:bg-gray-600"
+        onclick={onUndo}
+        disabled={events.length === 0 || actionsDisabled}
+      >
+        Undo Last Action
+      </button>
+      <button
+        class="flex-1 transform rounded bg-green-500 px-4 py-3 font-bold text-white shadow-lg transition-all hover:scale-105 hover:bg-green-600"
+        onclick={onNewGame}
+        disabled={actionsDisabled}
+      >
+        Start New Game
+      </button>
+    </div>
+  {/if}
 </div>

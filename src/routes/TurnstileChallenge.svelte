@@ -59,14 +59,19 @@
 </script>
 
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
-  const { siteKey, onToken } = $props<{
+  const {
+    siteKey,
+    onToken,
+  }: {
     siteKey: string | null;
     onToken: (token: string) => void;
-  }>();
+  } = $props();
   let container = $state<HTMLDivElement>();
-  let status = $state(siteKey ? 'Loading verification…' : 'Verification is not configured.');
+  let status = $state(
+    untrack(() => (siteKey ? 'Loading verification…' : 'Verification is not configured.')),
+  );
 
   onMount(() => {
     if (!siteKey) {

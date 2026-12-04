@@ -139,9 +139,34 @@ export async function trackedGameExists(database: D1Database, gameId: string): P
   );
 }
 
+export interface TrackedGameCreationRecord {
+  gameId: string;
+  opponentId: string;
+  status: 'active' | 'completed';
+}
+
+export async function getTrackedGameByCreationKey(
+  database: D1Database,
+  creatorId: string,
+  creationKey: string,
+): Promise<TrackedGameCreationRecord | null> {
+  const row = await primary(database)
+    .prepare(
+      `SELECT game_id, player_two_id, status
+       FROM tracked_games WHERE creator_id = ? AND creation_key = ?`,
+    )
+    .bind(creatorId, creationKey)
+    .first<{ game_id: string; player_two_id: string; status: 'active' | 'completed' }>();
+  return row ? { gameId: row.game_id, opponentId: row.player_two_id, status: row.status } : null;
+}
+
 export async function insertTrackedGame(
   database: D1Database,
-  game: Required<Pick<PersistedGame, 'gameId' | 'creatorId' | 'participants'>>,
+  game: Required<Pick<PersistedGame, 'gameId' | 'creatorId' | 'participants'>> & {
+    creationKey: string;
+    creationIpHash: string;
+    creationAccountHash: string;
+  },
   now: number,
 ): Promise<void> {
   await database
@@ -149,8 +174,9 @@ export async function insertTrackedGame(
       `INSERT INTO tracked_games
          (game_id, creator_id, player_one_id, player_one_username,
           player_two_id, player_two_username, events_json, state_json,
-          revision, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`,
+          revision, status, created_at, updated_at, creation_key,
+          creation_ip_hash, creation_account_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?, ?, ?)`,
     )
     .bind(
       game.gameId,
@@ -163,8 +189,27 @@ export async function insertTrackedGame(
       stateJson(createInitialState()),
       now,
       now,
+      game.creationKey,
+      game.creationIpHash,
+      game.creationAccountHash,
     )
     .run();
+}
+
+export async function getCreationRetryAfter(
+  database: D1Database,
+  scope: 'ip' | 'account',
+  keyHash: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<number> {
+  const row = await primary(database)
+    .prepare(
+      `SELECT expires_at FROM tracked_game_creation_limits
+       WHERE scope = ? AND key_hash = ? AND expires_at > ?`,
+    )
+    .bind(scope, keyHash, nowSeconds)
+    .first<{ expires_at: number }>();
+  return Math.max(1, (row?.expires_at ?? nowSeconds + 1) - nowSeconds);
 }
 
 export type TrackedUpdateResult =

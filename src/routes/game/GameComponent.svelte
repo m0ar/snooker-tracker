@@ -5,17 +5,16 @@
   import { getColors } from '$lib/state-utils';
   import { activeGameSave } from '$lib/active-game-save';
   import FoulDialogue from '../FoulDialogue.svelte';
-  import { onDestroy, onMount } from 'svelte';
-  import { replaceState } from '$app/navigation';
-  import { page } from '$app/stores';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import EventList from '../EventList.svelte';
   import CopyableGameId from '../CopyableGameId.svelte';
   import PlayerInfo from '../PlayerInfo.svelte';
   import EndgameScreen from '../EndgameScreen.svelte';
 
   const { data } = $props();
-  const canScore = !data.initialState?.creatorId || data.initialState.creatorId === data.user?.id;
-  const store = createSnookerStore(data.initialState, undefined, { canPersist: canScore });
+  const { initialState, user } = untrack(() => data);
+  const canScore = initialState?.creatorId === user?.id;
+  const store = createSnookerStore(initialState, undefined, { canPersist: canScore });
   const game = $derived($store.currentState);
   const playerNames = $derived(playerNamesForGame($store));
   const colorsOn = $derived(getColors().slice(-game.colorsRemaining));
@@ -44,9 +43,6 @@
   onMount(() => {
     if (canScore && data.initialState?.creatorId) {
       unregisterSave = activeGameSave.register(store);
-    }
-    if (!data.initialState) {
-      replaceState(`/game/${$store.gameId}`, $page.state);
     }
   });
 
@@ -90,7 +86,9 @@
 
   {#if !canScore}
     <p class="mb-4 rounded border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
-      This game is read-only. Only the game creator can record scores.
+      {data.initialState?.creatorId
+        ? 'This game is read-only. Only the game creator can record scores.'
+        : 'This legacy game is retained for read-only compatibility; scores can no longer be changed.'}
     </p>
   {/if}
 
@@ -102,13 +100,14 @@
       onUndo={() => store.undoLastEvent()}
       onNewGame={startNextGame}
       actionsDisabled={actionsLocked || startingNext}
+      showActions={canScore}
     />
     {#if nextGameError}<p class="text-sm text-red-700" role="alert">{nextGameError}</p>{/if}
   {:else}
     <div class="mb-4 text-center">
       <div>Reds Remaining: {game.redsRemaining}</div>
 
-      {#if game.isRespot}
+      {#if game.isRespot && canScore}
         <div class="mt-2 text-sm text-gray-600">
           {#if game.respotChoice === undefined}
             <button
@@ -143,7 +142,7 @@
       {/if}
     </div>
 
-    {#if !game.isRespot}
+    {#if !game.isRespot && canScore}
       <div class="space-y-4">
         <!-- Ball buttons -->
         <div class="grid grid-cols-3 gap-2">
@@ -195,6 +194,7 @@
       {playerNames}
       onUndo={store.undoLastEvent}
       undoDisabled={actionsLocked}
+      showUndo={canScore}
     />
   {/if}
   <CopyableGameId gameId={$store.gameId} />

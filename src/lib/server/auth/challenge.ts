@@ -5,6 +5,7 @@ const TURNSTILE_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0
 interface TurnstileSiteverifyResponse {
   success?: boolean;
   hostname?: string;
+  action?: string;
 }
 
 export interface ChallengeVerification {
@@ -55,7 +56,9 @@ export async function verifyTurnstileChallenge({
     });
     if (!response.ok) return false;
     const result = (await response.json()) as TurnstileSiteverifyResponse;
-    return result.success === true && result.hostname === expectedHostname;
+    return (
+      result.success === true && result.hostname === expectedHostname && result.action === 'login'
+    );
   } catch {
     return false;
   } finally {

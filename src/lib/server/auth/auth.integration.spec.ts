@@ -1,9 +1,4 @@
-import type {
-  D1Database,
-  D1PreparedStatement,
-  D1Result,
-  KVNamespace,
-} from '@cloudflare/workers-types';
+import type { D1Database, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
 import type { Cookies, RequestEvent } from '@sveltejs/kit';
 import { readFile } from 'node:fs/promises';
 import { Miniflare } from 'miniflare';
@@ -22,7 +17,7 @@ import { getCareerStatistics } from '../statistics/data';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
-import { hashPassword, hashSessionToken } from './crypto';
+import { hashIdentifier, hashPassword, hashSessionToken } from './crypto';
 import {
   AUTH_RATE_LIMIT_WINDOW_SECONDS,
   consumeRateLimit,
@@ -40,6 +35,12 @@ import {
   setSessionCookie,
 } from './sessions';
 import type { PasswordRecord } from './types';
+import {
+  API_RATE_LIMIT_WINDOW_SECONDS,
+  consumeApiRateLimits,
+  LEGACY_READ_LIMIT,
+  USER_SEARCH_LIMIT,
+} from '../security/api-rate-limit';
 
 const D1_BRIDGE_WORKER = `
 export default {
@@ -66,6 +67,25 @@ export default {
   }
 };
 `;
+
+function createTestMiniflare(databaseName: string): Miniflare {
+  return new Miniflare({
+    workers: [
+      {
+        config: {
+          name: databaseName,
+          compatibilityDate: '2024-11-01',
+          manifest: {
+            mainModule: 'worker.js',
+            modulesRoot: process.cwd(),
+            modules: { 'worker.js': { type: 'esm', contents: D1_BRIDGE_WORKER } },
+          },
+          env: { DB: { type: 'd1', name: databaseName } },
+        },
+      },
+    ],
+  });
+}
 
 interface BridgeRequest {
   action: 'all' | 'batch' | 'exec' | 'first' | 'run';
@@ -144,12 +164,26 @@ function withFailingSessionDeletion(source: D1Database): D1Database {
 }
 
 async function applyMigration(target: MiniflareD1, migration: string): Promise<void> {
-  const sql = await readFile(new URL(migration, import.meta.url), 'utf8');
-  const statements = sql
-    .replace(/^--.*$/gm, '')
-    .split(';')
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const sql = (await readFile(new URL(migration, import.meta.url), 'utf8')).replace(/^--.*$/gm, '');
+  const statements: string[] = [];
+  let current = '';
+  let inTrigger = false;
+  for (const line of sql.split('\n')) {
+    current += `${line}\n`;
+    if (/^\s*CREATE TRIGGER\b/i.test(line)) inTrigger = true;
+    if (inTrigger) {
+      if (/^END;\s*$/i.test(line)) {
+        statements.push(current.trim());
+        current = '';
+        inTrigger = false;
+      }
+      continue;
+    }
+    const parts = current.split(';');
+    current = parts.pop() ?? '';
+    statements.push(...parts.map((part) => part.trim()).filter(Boolean));
+  }
+  if (current.trim()) statements.push(current.trim());
   for (const statement of statements) await target.prepare(statement).run();
 }
 
@@ -253,6 +287,10 @@ function eventsAtFinalBlack(foulCount: number): import('$lib/types').GameEvent[]
 
 function appendGameEvent(events: import('$lib/types').GameEvent[], event: NewGameEvent): void {
   events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as never);
+}
+
+function trackedCreationBody(opponentId: string, idempotencyKey = crypto.randomUUID()): string {
+  return JSON.stringify({ opponentId, idempotencyKey });
 }
 
 function authRequest(
@@ -405,9 +443,10 @@ async function createGameForTests(): Promise<{
   await addUser('Creator', 'creator-id');
   await addUser('Opponent', 'opponent-id');
   const created = (await createTrackedGame({
-    request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+    request: authRequest('/api/game', trackedCreationBody('opponent-id')),
     locals: { user: { id: 'creator-id', username: 'Creator' } },
     platform: { env: { HISTORY_DB: database.asDatabase() } },
+    getClientAddress: () => '203.0.113.80',
   } as unknown as RequestEvent)) as Response;
   expect(created.status).toBe(201);
   const { gameId } = (await created.json()) as { gameId: string };
@@ -501,12 +540,7 @@ async function saturateAccount(account: string, now = fixedNow): Promise<void> {
 }
 
 beforeAll(async () => {
-  miniflare = new Miniflare({
-    modules: true,
-    script: D1_BRIDGE_WORKER,
-    compatibilityDate: '2024-11-01',
-    d1Databases: { DB: 'auth-integration-tests' },
-  });
+  miniflare = createTestMiniflare('auth-integration-tests');
   database = new MiniflareD1(miniflare);
 
   // Load the checked-in migrations directly (with runner-style comment splitting), so tests use
@@ -516,6 +550,7 @@ beforeAll(async () => {
     '../../../../migrations/0002_auth_rate_limits.sql',
     '../../../../migrations/0003_tracked_games.sql',
     '../../../../migrations/0004_completed_game_results.sql',
+    '../../../../migrations/0005_creation_security.sql',
   ]) {
     await applyMigration(database, migration);
   }
@@ -533,7 +568,9 @@ beforeEach(async () => {
     `DELETE FROM tracked_games;
      DELETE FROM sessions;
      DELETE FROM users;
-     DELETE FROM auth_rate_limits;`,
+     DELETE FROM auth_rate_limits;
+     DELETE FROM api_rate_limits;
+     DELETE FROM tracked_game_creation_limits;`,
   );
 });
 
@@ -626,6 +663,82 @@ describe('real D1 authentication SQL', () => {
       .bind(fixedNow)
       .first<{ count: number }>();
     expect(expired?.count).toBe(5);
+  });
+});
+
+describe('real D1 authenticated read throttles', () => {
+  it('enforces exact account and trusted-address thresholds, expiry, and hashed storage', async () => {
+    const now = 50_000;
+    let result = { allowed: false, retryAfterSeconds: 0 };
+    for (let attempt = 1; attempt <= USER_SEARCH_LIMIT; attempt += 1) {
+      result = await consumeApiRateLimits(
+        database.asDatabase(),
+        'search',
+        'account-id',
+        '198.51.100.77',
+        now,
+      );
+      expect(result.allowed).toBe(true);
+    }
+    result = await consumeApiRateLimits(
+      database.asDatabase(),
+      'search',
+      'account-id',
+      '198.51.100.77',
+      now,
+    );
+    expect(result).toEqual({
+      allowed: false,
+      retryAfterSeconds: API_RATE_LIMIT_WINDOW_SECONDS,
+    });
+
+    const serialized = JSON.stringify(
+      await database.prepare(`SELECT * FROM api_rate_limits WHERE scope LIKE 'search_%'`).all(),
+    );
+    expect(serialized).not.toContain('198.51.100.77');
+    expect(serialized).not.toContain('account-id');
+
+    await database
+      .prepare(
+        `UPDATE api_rate_limits SET window_started_at = ?, expires_at = ?
+         WHERE scope LIKE 'search_%'`,
+      )
+      .bind(now - 1, now)
+      .run();
+    expect(
+      await consumeApiRateLimits(
+        database.asDatabase(),
+        'search',
+        'account-id',
+        '198.51.100.77',
+        now,
+      ),
+    ).toEqual({ allowed: true, retryAfterSeconds: API_RATE_LIMIT_WINDOW_SECONDS });
+
+    for (let attempt = 1; attempt <= LEGACY_READ_LIMIT; attempt += 1) {
+      expect(
+        (
+          await consumeApiRateLimits(
+            database.asDatabase(),
+            'legacy',
+            'legacy-account',
+            '198.51.100.78',
+            now,
+          )
+        ).allowed,
+      ).toBe(true);
+    }
+    expect(
+      (
+        await consumeApiRateLimits(
+          database.asDatabase(),
+          'legacy',
+          'legacy-account',
+          '198.51.100.78',
+          now,
+        )
+      ).allowed,
+    ).toBe(false);
   });
 });
 
@@ -1105,30 +1218,50 @@ describe('session hooks and anonymous compatibility', () => {
     ).not.toBeNull();
   });
 
-  it('continues serving anonymous game data without an authentication binding', async () => {
+  it('requires authentication for legacy reads and permanently rejects legacy writes', async () => {
+    await addUser('LegacyReader', 'legacy-reader');
     const game = { gameId: 'friendly-game', events: [] };
-    const gameStates = {
-      get: vi.fn(async () => null),
-      put: vi.fn(async () => undefined),
-    } as unknown as KVNamespace;
-    const saved = (await saveGame({
-      request: new Request(`${origin}/api/game/friendly-game`, {
+    _putRawLocalGame(game.gameId, JSON.stringify(game));
+
+    const anonymous = (await getGame({
+      params: { id: game.gameId },
+      locals: { user: null },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+    } as unknown as RequestEvent)) as Response;
+    expect(anonymous.status).toBe(401);
+
+    const authenticated = (await getGame({
+      params: { id: game.gameId },
+      locals: { user: { id: 'legacy-reader', username: 'LegacyReader' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.44',
+    } as unknown as RequestEvent)) as Response;
+    expect(authenticated.status).toBe(200);
+    expect(await authenticated.json()).toEqual(game);
+    for (let attempt = 1; attempt < LEGACY_READ_LIMIT; attempt += 1) {
+      await consumeApiRateLimits(database.asDatabase(), 'legacy', 'legacy-reader', '203.0.113.44');
+    }
+    const throttled = (await getGame({
+      params: { id: game.gameId },
+      locals: { user: { id: 'legacy-reader', username: 'LegacyReader' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.44',
+    } as unknown as RequestEvent)) as Response;
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get('retry-after')).not.toBeNull();
+    expect(throttled.headers.get('cache-control')).toBe('no-store');
+
+    const retiredWrite = (await saveGame({
+      request: new Request(`${origin}/api/game/${game.gameId}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', origin },
         body: JSON.stringify(game),
       }),
-      params: { id: 'friendly-game' },
-      locals: { user: null },
-      platform: { env: { GAME_STATES: gameStates } },
+      params: { id: game.gameId },
+      locals: { user: { id: 'legacy-reader', username: 'LegacyReader' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
     } as unknown as RequestEvent)) as Response;
-    expect(saved.status).toBe(200);
-
-    const response = (await getGame({
-      params: { id: 'friendly-game' },
-      platform: { env: { GAME_STATES: gameStates } },
-    } as unknown as RequestEvent)) as Response;
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(game);
+    expect(retiredWrite.status).toBe(410);
   });
 });
 
@@ -1169,13 +1302,25 @@ describe('safe user discovery and tracked games', () => {
       url: new URL(`${origin}/api/users/search?q=P`),
       locals: { user: { id: 'self', username: 'PlayerOne' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(short.status).toBe(400);
+
+    const missingAddress = (await searchUsers({
+      url: new URL(`${origin}/api/users/search?q=play`),
+      locals: { user: { id: 'self', username: 'PlayerOne' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => {
+        throw new Error('unavailable');
+      },
+    } as unknown as RequestEvent)) as Response;
+    expect(missingAddress.status).toBe(503);
 
     const response = (await searchUsers({
       url: new URL(`${origin}/api/users/search?q=play`),
       locals: { user: { id: 'self', username: 'PlayerOne' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -1187,13 +1332,24 @@ describe('safe user discovery and tracked games', () => {
     ).toBe(true);
   });
 
+  it('requires authentication before tracked game creation', async () => {
+    const response = (await createTrackedGame({
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
+      locals: { user: null },
+    } as unknown as RequestEvent)) as Response;
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
   it('creates a server-identified game and shares development storage across endpoints', async () => {
     await addUser('Creator', 'creator-id');
     await addUser('Opponent', 'opponent-id');
     const response = (await createTrackedGame({
-      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
       locals: { user: { id: 'creator-id', username: 'Creator' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.80',
     } as unknown as RequestEvent)) as Response;
     expect(response.status).toBe(201);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -1202,6 +1358,7 @@ describe('safe user discovery and tracked games', () => {
     const loaded = (await getGame({
       params: { id: gameId },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(loaded.status).toBe(200);
     expect(await loaded.json()).toEqual({
@@ -1214,6 +1371,206 @@ describe('safe user discovery and tracked games', () => {
       ],
       revision: 0,
     });
+  });
+
+  it('makes sequential and concurrent creation retries authoritative and conflict-safe', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    await addUser('OtherOpponent', 'other-id');
+    const key = '00000000-0000-4000-8000-000000000010';
+    const event = (opponentId: string) =>
+      ({
+        request: authRequest('/api/game', trackedCreationBody(opponentId, key)),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => '203.0.113.90',
+      }) as unknown as RequestEvent;
+
+    const [first, retry] = (await Promise.all([
+      createTrackedGame(event('opponent-id')),
+      createTrackedGame(event('opponent-id')),
+    ])) as Response[];
+    expect([first.status, retry.status].sort()).toEqual([200, 201]);
+    const firstPayload = (await first.json()) as { gameId: string; status: string };
+    const retryPayload = (await retry.json()) as { gameId: string; status: string };
+    expect(retryPayload).toEqual(firstPayload);
+    expect(firstPayload.status).toBe('active');
+
+    const sequential = (await createTrackedGame(event('opponent-id'))) as Response;
+    expect(sequential.status).toBe(200);
+    expect(await sequential.json()).toEqual(firstPayload);
+    const conflict = (await createTrackedGame(event('other-id'))) as Response;
+    expect(conflict.status).toBe(409);
+
+    const rows = await database
+      .prepare('SELECT COUNT(*) AS count FROM tracked_games WHERE creator_id = ?')
+      .bind('creator-id')
+      .first<{ count: number }>();
+    expect(rows?.count).toBe(1);
+    const charges = await database
+      .prepare(`SELECT scope, attempts FROM tracked_game_creation_limits ORDER BY scope`)
+      .all<{ scope: string; attempts: number }>();
+    expect(charges.results).toEqual([
+      { scope: 'account', attempts: 1 },
+      { scope: 'ip', attempts: 1 },
+    ]);
+
+    const game = await getTrackedGame(database.asDatabase(), firstPayload.gameId);
+    if (!game) throw new Error('Expected idempotent tracked game');
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+    expect(
+      ((await saveGame(saveEventFor(game.gameId, { ...game, events: terminal }))) as Response)
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await getCareerStatistics(database.asDatabase(), {
+          id: 'creator-id',
+          username: 'Creator',
+        })
+      ).metrics.gamesPlayed,
+    ).toBe(1);
+
+    const persisted = JSON.stringify(
+      await database.prepare('SELECT * FROM tracked_game_creation_limits').all(),
+    );
+    expect(persisted).not.toContain('203.0.113.90');
+  });
+
+  it('caps active games and frees a slot after authoritative completion', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const makeEvent = (index: number) =>
+      ({
+        request: authRequest(
+          '/api/game',
+          trackedCreationBody(
+            'opponent-id',
+            `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+          ),
+        ),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => '203.0.113.91',
+      }) as unknown as RequestEvent;
+    const games: Array<{ gameId: string }> = [];
+    for (let index = 1; index <= 5; index += 1) {
+      const response = (await createTrackedGame(makeEvent(index))) as Response;
+      expect(response.status).toBe(201);
+      games.push((await response.json()) as { gameId: string });
+    }
+    expect(((await createTrackedGame(makeEvent(6))) as Response).status).toBe(409);
+
+    const loaded = await getTrackedGame(database.asDatabase(), games[0].gameId);
+    if (!loaded) throw new Error('Expected tracked game');
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+    const completed = (await saveGame(
+      saveEventFor(games[0].gameId, { ...loaded, events: terminal }),
+    )) as Response;
+    expect(completed.status).toBe(200);
+    expect(((await createTrackedGame(makeEvent(6))) as Response).status).toBe(201);
+  });
+
+  it('fails tracked creation closed when no trusted client address is available', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const response = (await createTrackedGame({
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => {
+        throw new Error('address unavailable');
+      },
+    } as unknown as RequestEvent)) as Response;
+    expect(response.status).toBe(503);
+  });
+
+  it('enforces exact account creation windows and resets expired counters', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const accountHash = await hashIdentifier('tracked-game-creation:account:creator-id');
+    await database
+      .prepare(
+        `INSERT INTO tracked_game_creation_limits
+           (scope, key_hash, attempts, window_started_at, expires_at)
+         VALUES ('account', ?, 9, 1000, 1900)`,
+      )
+      .bind(accountHash)
+      .run();
+    const event = (suffix: number) =>
+      ({
+        request: authRequest(
+          '/api/game',
+          trackedCreationBody(
+            'opponent-id',
+            `00000000-0000-4000-8000-${String(suffix).padStart(12, '0')}`,
+          ),
+        ),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => '203.0.113.92',
+      }) as unknown as RequestEvent;
+    expect(((await createTrackedGame(event(1))) as Response).status).toBe(201);
+    const limited = (await createTrackedGame(event(2))) as Response;
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('retry-after')).toBe('900');
+    expect(limited.headers.get('cache-control')).toBe('no-store');
+
+    await database
+      .prepare(
+        `UPDATE tracked_game_creation_limits
+         SET window_started_at = 999, expires_at = 1000 WHERE scope = 'account'`,
+      )
+      .run();
+    expect(((await createTrackedGame(event(2))) as Response).status).toBe(201);
+    expect(
+      await database
+        .prepare(
+          `SELECT attempts FROM tracked_game_creation_limits
+           WHERE scope = 'account' AND key_hash = ?`,
+        )
+        .bind(accountHash)
+        .first(),
+    ).toEqual({ attempts: 1 });
+  });
+
+  it('enforces the exact trusted-address creation threshold without retaining the address', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    vi.spyOn(Date, 'now').mockReturnValue(2_000_000);
+    const address = '203.0.113.93';
+    const ipHash = await hashIdentifier(`tracked-game-creation:ip:${address}`);
+    await database
+      .prepare(
+        `INSERT INTO tracked_game_creation_limits
+           (scope, key_hash, attempts, window_started_at, expires_at)
+         VALUES ('ip', ?, 29, 2000, 2900)`,
+      )
+      .bind(ipHash)
+      .run();
+    const event = (suffix: number) =>
+      ({
+        request: authRequest(
+          '/api/game',
+          trackedCreationBody(
+            'opponent-id',
+            `00000000-0000-4000-8000-${String(suffix).padStart(12, '0')}`,
+          ),
+        ),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => address,
+      }) as unknown as RequestEvent;
+    expect(((await createTrackedGame(event(1))) as Response).status).toBe(201);
+    const limited = (await createTrackedGame(event(2))) as Response;
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('retry-after')).toBe('900');
+    expect(
+      JSON.stringify(await database.prepare('SELECT * FROM tracked_game_creation_limits').all()),
+    ).not.toContain(address);
   });
 
   it('treats malformed and literal-null KV values as occupied tracked-ID collisions', async () => {
@@ -1229,13 +1586,17 @@ describe('safe user discovery and tracked games', () => {
       .mockReturnValueOnce('available-id' as `${string}-${string}-${string}-${string}-${string}`);
 
     const response = (await createTrackedGame({
-      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      request: authRequest(
+        '/api/game',
+        trackedCreationBody('opponent-id', '00000000-0000-4000-8000-000000000001'),
+      ),
       locals: { user: { id: 'creator-id', username: 'Creator' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.80',
     } as unknown as RequestEvent)) as Response;
 
     expect(response.status).toBe(201);
-    expect(await response.json()).toEqual({ gameId: 'available-id' });
+    expect(await response.json()).toEqual({ gameId: 'available-id', status: 'active' });
   });
 
   it('uses an explicit first-primary D1 session when the runtime provides it', async () => {
@@ -1290,12 +1651,7 @@ describe('safe user discovery and tracked games', () => {
   });
 
   it('backfills pre-0004 completed rows from authoritative state and events', async () => {
-    const migrationMiniflare = new Miniflare({
-      modules: true,
-      script: D1_BRIDGE_WORKER,
-      compatibilityDate: '2024-11-01',
-      d1Databases: { DB: 'result-migration-tests' },
-    });
+    const migrationMiniflare = createTestMiniflare('result-migration-tests');
     const migrationDatabase = new MiniflareD1(migrationMiniflare);
     try {
       for (const migration of [
@@ -1355,6 +1711,7 @@ describe('safe user discovery and tracked games', () => {
         migrationDatabase,
         '../../../../migrations/0004_completed_game_results.sql',
       );
+      await applyMigration(migrationDatabase, '../../../../migrations/0005_creation_security.sql');
       const row = await migrationDatabase
         .prepare(
           `SELECT revision, status, player_one_score, player_two_score, winner_slot, winner_id,
@@ -1647,6 +2004,7 @@ describe('safe user discovery and tracked games', () => {
     const loaded = (await getGame({
       params: { id: gameId },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(loaded.status).toBe(503);
   });
@@ -1655,9 +2013,10 @@ describe('safe user discovery and tracked games', () => {
     await addUser('Creator', 'creator-id');
     await addUser('Opponent', 'opponent-id');
     const created = (await createTrackedGame({
-      request: authRequest('/api/game', JSON.stringify({ opponentId: 'opponent-id' })),
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
       locals: { user: { id: 'creator-id', username: 'Creator' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.80',
     } as unknown as RequestEvent)) as Response;
     const { gameId } = (await created.json()) as { gameId: string };
     const game = {
@@ -1697,60 +2056,29 @@ describe('safe user discovery and tracked games', () => {
     const loaded = (await getGame({
       params: { id: gameId },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     const loadedGame = await loaded.json();
     expect(loadedGame.events).toHaveLength(1);
     expect(loadedGame.revision).toBe(1);
   });
 
-  it('keeps legacy updates anonymous but rejects conversion to tracked identity', async () => {
-    const legacy = { gameId: 'legacy-frame', events: [] };
-    const requestFor = (body: unknown) =>
+  it('rejects arbitrary game creation and sanitizes authenticated legacy compatibility reads', async () => {
+    await addUser('Reader', 'reader-id');
+    const requestFor = (id: string, body: unknown) =>
       ({
-        request: new Request(`${origin}/api/game/legacy-frame`, {
+        request: new Request(`${origin}/api/game/${id}`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', origin },
           body: JSON.stringify(body),
         }),
-        params: { id: 'legacy-frame' },
-        locals: { user: null },
-        platform: { env: {} },
+        params: { id },
+        locals: { user: { id: 'reader-id', username: 'Reader' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
       }) as unknown as RequestEvent;
-    expect(((await saveGame(requestFor(legacy))) as Response).status).toBe(200);
-    expect(
-      (
-        (await saveGame(
-          requestFor({
-            ...legacy,
-            creatorId: 'forged',
-            participants: [
-              { userId: 'forged', username: 'Forged' },
-              { userId: 'victim', username: 'Victim' },
-            ],
-          }),
-        )) as Response
-      ).status,
-    ).toBe(400);
-    expect(
-      (
-        (await saveGame(
-          requestFor({
-            ...legacy,
-            creatorId: 'forged',
-            participants: [
-              { userId: 'forged', username: 'Forged' },
-              { userId: 'victim', username: 'Victim' },
-            ],
-            revision: 0,
-          }),
-        )) as Response
-      ).status,
-    ).toBe(404);
-    const loaded = (await getGame({
-      params: { id: 'legacy-frame' },
-      platform: { env: {} },
-    } as unknown as RequestEvent)) as Response;
-    expect(await loaded.json()).toEqual(legacy);
+
+    const unused = { gameId: 'arbitrary-unused-key', events: [] };
+    expect(((await saveGame(requestFor(unused.gameId, unused))) as Response).status).toBe(410);
 
     await putStoredGame({
       gameId: 'forged-kv-frame',
@@ -1764,18 +2092,13 @@ describe('safe user discovery and tracked games', () => {
     });
     const forgedLoaded = (await getGame({
       params: { id: 'forged-kv-frame' },
+      locals: { user: { id: 'reader-id', username: 'Reader' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(await forgedLoaded.json()).toEqual({ gameId: 'forged-kv-frame', events: [] });
+    expect(((await saveGame(requestFor('forged-kv-frame', unused))) as Response).status).toBe(410);
 
-    const legacyTerminal = eventsAtFinalBlack(20);
-    appendGameEvent(legacyTerminal, { type: 'POT', player: 0, color: 'black', points: 7 });
-    const legacyCompletionEvent = requestFor({
-      gameId: 'legacy-frame',
-      events: legacyTerminal,
-    });
-    legacyCompletionEvent.platform = { env: { HISTORY_DB: database.asDatabase() } } as never;
-    expect(((await saveGame(legacyCompletionEvent)) as Response).status).toBe(200);
     const trackedRows = await database
       .prepare('SELECT COUNT(*) AS count FROM tracked_games')
       .first<{ count: number }>();
@@ -1838,6 +2161,7 @@ describe('real D1 player statistics', () => {
       url: new URL(`${origin}/api/statistics?opponent=bob-id`),
       locals: { user: { id: 'alice-id', username: 'Alice' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
 
     expect(response.status).toBe(200);
@@ -1938,6 +2262,7 @@ describe('real D1 player statistics', () => {
       url: new URL(`${origin}/api/statistics`),
       locals: { user: { id: 'new-id', username: 'NewPlayer' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     expect(await career.json()).toEqual({
       current: {
@@ -1957,6 +2282,7 @@ describe('real D1 player statistics', () => {
       url: new URL(`${origin}/api/statistics?opponent=other-id`),
       locals: { user: { id: 'new-id', username: 'NewPlayer' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     const payload = (await matchup.json()) as {
       headToHead: { gamesPlayed: number; players: Array<{ metrics: { gamesPlayed: number } }> };
@@ -1991,6 +2317,7 @@ describe('real D1 player statistics', () => {
       url: new URL(`${origin}/api/statistics`),
       locals: { user: { id: 'alice-id', username: 'Alice' } },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.81',
     } as unknown as RequestEvent)) as Response;
     const payload = (await response.json()) as { current: { metrics: { gamesPlayed: number } } };
     expect(payload.current.metrics.gamesPlayed).toBe(0);
@@ -2008,6 +2335,7 @@ describe('real D1 player statistics', () => {
         url: new URL(`${origin}${url}`),
         locals: { user },
         platform: selectedDatabase ? { env: { HISTORY_DB: selectedDatabase } } : undefined,
+        getClientAddress: () => '203.0.113.82',
       }) as unknown as RequestEvent;
 
     const anonymous = (await getStatistics(eventFor('/api/statistics', null))) as Response;
@@ -2067,6 +2395,16 @@ describe('real D1 player statistics', () => {
         )) as Response
       ).status,
     ).toBe(503);
+
+    const missingAddress = (await getStatistics({
+      url: new URL(`${origin}/api/statistics`),
+      locals: { user: { id: 'alice-id', username: 'Alice' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => {
+        throw new Error('unavailable');
+      },
+    } as unknown as RequestEvent)) as Response;
+    expect(missingAddress.status).toBe(503);
 
     const failingDatabase = {
       prepare: () => {

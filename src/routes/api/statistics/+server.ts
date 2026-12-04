@@ -1,5 +1,7 @@
 import { findSafeUserById } from '$lib/server/auth/data';
+import { getTrustedClientAddress } from '$lib/server/auth/rate-limit';
 import { getCareerStatistics, getMatchupStatistics } from '$lib/server/statistics/data';
+import { consumeApiRateLimits, rateLimitedHeaders } from '$lib/server/security/api-rate-limit';
 import { json, type RequestHandler } from '@sveltejs/kit';
 
 const USER_ID_MAX_LENGTH = 128;
@@ -10,7 +12,7 @@ function validOpponentId(value: string): boolean {
   return value.length > 0 && value.length <= USER_ID_MAX_LENGTH && USER_ID_PATTERN.test(value);
 }
 
-export const GET: RequestHandler = async ({ url, locals, platform }) => {
+export const GET: RequestHandler = async ({ url, locals, platform, getClientAddress }) => {
   if (!locals.user) {
     return json({ error: 'Sign in to view statistics' }, { status: 401, headers });
   }
@@ -30,7 +32,24 @@ export const GET: RequestHandler = async ({ url, locals, platform }) => {
     return json({ error: 'Statistics are temporarily unavailable' }, { status: 503, headers });
   }
 
+  const trustedAddress = getTrustedClientAddress(getClientAddress);
+  if (!trustedAddress) {
+    return json({ error: 'Trusted client address is unavailable' }, { status: 503, headers });
+  }
+
   try {
+    const limit = await consumeApiRateLimits(
+      database,
+      'statistics',
+      locals.user.id,
+      trustedAddress,
+    );
+    if (!limit.allowed) {
+      return json(
+        { error: 'Statistics rate limit exceeded' },
+        { status: 429, headers: rateLimitedHeaders(limit.retryAfterSeconds) },
+      );
+    }
     if (opponentId === undefined) {
       const current = await getCareerStatistics(database, locals.user);
       return json({ current }, { headers });

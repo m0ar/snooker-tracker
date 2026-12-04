@@ -1,4 +1,3 @@
-import { createLongNameId } from 'mnemonic-id';
 import { writable, type Writable } from 'svelte/store';
 import type { ColorName, GameState, FoulPoints, GameEvent, PersistedGame, Player } from './types';
 import {
@@ -10,7 +9,7 @@ import {
   minimumFoulPoints,
 } from './state-utils';
 import { writeRemoteState } from './api';
-import { goto, pushState } from '$app/navigation';
+import { goto } from '$app/navigation';
 
 export const modLogCtx = { module: 'snooker-store' };
 
@@ -44,17 +43,17 @@ export { createInitialState } from './state-utils';
 
 export interface SnookerStoreOptions {
   canPersist?: boolean;
-  createTrackedGame?: (opponentId: string) => Promise<string>;
+  createTrackedGame?: (opponentId: string, idempotencyKey: string) => Promise<string>;
   navigate?: (path: string) => Promise<void>;
   saveState?: (state: PersistedGame) => Promise<number | undefined>;
   saveDelayMs?: number;
 }
 
-async function requestTrackedGame(opponentId: string): Promise<string> {
+async function requestTrackedGame(opponentId: string, idempotencyKey: string): Promise<string> {
   const response = await fetch('/api/game', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ opponentId }),
+    body: JSON.stringify({ opponentId, idempotencyKey }),
   });
   const payload = (await response.json().catch(() => null)) as { gameId?: string } | null;
   if (!response.ok || !payload?.gameId) throw new Error('Tracked game creation failed');
@@ -62,11 +61,11 @@ async function requestTrackedGame(opponentId: string): Promise<string> {
 }
 
 export const createSnookerStore = (
-  persistedGame?: PersistedGame,
+  persistedGame: PersistedGame,
   stateOverride?: GameState,
   options: SnookerStoreOptions = {},
 ): SnookerStore => {
-  const initial: PersistedGame = persistedGame ?? { gameId: createLongNameId(), events: [] };
+  const initial: PersistedGame = persistedGame;
 
   let currentState: GameState;
   if (stateOverride !== undefined) {
@@ -91,12 +90,13 @@ export const createSnookerStore = (
   const saveDelayMs = options.saveDelayMs ?? 1_000;
   let currentStore!: Store;
   let observedSignature = JSON.stringify([initial.gameId, initial.events]);
-  let changeVersion = persistedGame ? 0 : 1;
+  let changeVersion = 0;
   let savedVersion = 0;
   let saveTimeout: ReturnType<typeof setTimeout> | undefined;
   let savePromise: Promise<void> | null = null;
   let mutationLockCount = 0;
   let disposed = false;
+  let pendingNextCreation: { opponentId: string; idempotencyKey: string } | undefined;
 
   const persistedSnapshot = (store: Store): PersistedGame => ({
     gameId: store.gameId,
@@ -151,7 +151,6 @@ export const createSnookerStore = (
       scheduleSave();
     }
   });
-  if (!persistedGame) scheduleSave();
 
   const appendEvent = (store: Store, event: NewGameEvent) => {
     const newEvent = {
@@ -262,21 +261,23 @@ export const createSnookerStore = (
           (participant) => participant.userId !== currentStore.creatorId,
         );
         if (!opponent) throw new Error('Tracked opponent is unavailable');
-        const gameId = await (options.createTrackedGame ?? requestTrackedGame)(opponent.userId);
+        if (!pendingNextCreation || pendingNextCreation.opponentId !== opponent.userId) {
+          pendingNextCreation = {
+            opponentId: opponent.userId,
+            idempotencyKey: crypto.randomUUID(),
+          };
+        }
+        const gameId = options.createTrackedGame
+          ? await options.createTrackedGame(opponent.userId, pendingNextCreation.idempotencyKey)
+          : await requestTrackedGame(opponent.userId, pendingNextCreation.idempotencyKey);
         await (options.navigate ?? (async (path) => void (await goto(path))))(
           `/game/${encodeURIComponent(gameId)}`,
         );
+        pendingNextCreation = undefined;
         return;
       }
 
-      const newStore: Store = {
-        gameId: createLongNameId(),
-        events: [],
-        currentState: createInitialState(),
-        mutationsLocked: false,
-      };
-      set(newStore);
-      pushState(`/game/${newStore.gameId}`, {});
+      throw new Error('Legacy games are read-only');
     },
 
     undoLastEvent: () => {

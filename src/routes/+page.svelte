@@ -28,17 +28,12 @@
 <div class="mx-auto grid w-full max-w-4xl gap-6 md:grid-cols-2">
   <section class="rounded-lg bg-white p-6 shadow-lg">
     <h1 class="text-2xl font-bold">Snooker Tracker</h1>
-    <p class="mt-2 text-gray-600">Track a frame live and share its game ID.</p>
+    <p class="mt-2 text-gray-600">
+      Sign in to create a tracked frame with another registered player.
+    </p>
 
     <div class="mt-6 space-y-4">
-      <button
-        class="w-full rounded bg-green-600 p-2 font-medium text-white hover:bg-green-700"
-        onclick={() => goto('/game')}
-      >
-        Start anonymous game
-      </button>
-
-      <div class="text-center text-sm text-gray-500">or load an existing game</div>
+      <div class="text-center text-sm text-gray-500">Load an existing game</div>
       <form class="space-y-2" onsubmit={loadGame}>
         <label class="sr-only" for="game-id">Game ID</label>
         <input

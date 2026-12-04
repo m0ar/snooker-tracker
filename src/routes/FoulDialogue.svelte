@@ -6,11 +6,7 @@
     store,
     onClose,
     disabled = false,
-  } = $props<{
-    store: SnookerStore;
-    onClose: () => void;
-    disabled?: boolean;
-  }>();
+  }: { store: SnookerStore; onClose: () => void; disabled?: boolean } = $props();
 
   const allowedPoints = $derived(
     FOUL_POINTS.filter((points) => points >= minimumFoulPoints($store.currentState)),
