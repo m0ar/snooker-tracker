@@ -2,9 +2,14 @@
   import { type SnookerStore } from '$lib/snooker-store';
   import { FOUL_POINTS } from '$lib/types';
   import { minimumFoulPoints } from '$lib/state-utils';
-  const { store, onClose } = $props<{
+  const {
+    store,
+    onClose,
+    disabled = false,
+  } = $props<{
     store: SnookerStore;
     onClose: () => void;
+    disabled?: boolean;
   }>();
 
   const allowedPoints = $derived(
@@ -14,7 +19,7 @@
   let lostBall = $state(false);
   let retakeShot = $state(false);
   const handleFoul = () => {
-    if (selectedPoints) {
+    if (!disabled && selectedPoints) {
       store.handleFoul(selectedPoints, lostBall, retakeShot);
       onClose();
     }
@@ -32,6 +37,7 @@
           class:bg-red-500={selectedPoints !== points}
           class:bg-red-700={selectedPoints === points}
           onclick={() => (selectedPoints = points)}
+          {disabled}
         >
           {points} points
         </button>
@@ -40,13 +46,13 @@
 
     {#if $store.currentState.redsRemaining > 0}
       <label class="mb-4 flex items-center gap-2">
-        <input type="checkbox" class="h-4 w-4" bind:checked={lostBall} />
+        <input type="checkbox" class="h-4 w-4" bind:checked={lostBall} {disabled} />
         <span>Lost red ball</span>
       </label>
     {/if}
 
     <label class="mb-4 flex items-center gap-2">
-      <input type="checkbox" class="h-4 w-4" bind:checked={retakeShot} />
+      <input type="checkbox" class="h-4 w-4" bind:checked={retakeShot} {disabled} />
       <span>Retake shot</span>
     </label>
 
@@ -58,6 +64,7 @@
             handleFoul();
           }
         }}
+        {disabled}
       >
         Confirm
       </button>

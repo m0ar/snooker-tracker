@@ -14,7 +14,7 @@ import { goto, pushState } from '$app/navigation';
 
 export const modLogCtx = { module: 'snooker-store' };
 
-export type Store = PersistedGame & { currentState: GameState };
+export type Store = PersistedGame & { currentState: GameState; mutationsLocked: boolean };
 type NewGameEvent = GameEvent extends infer Event
   ? Event extends GameEvent
     ? Omit<Event, 'timestamp' | 'sequenceNumber'>
@@ -31,6 +31,9 @@ export interface SnookerStore extends Writable<Store> {
   flush: () => Promise<void>;
   isDirty: () => boolean;
   isSaveInFlight: () => boolean;
+  /** Synchronously blocks gameplay mutations until the returned release function is called. */
+  lockMutations: () => () => void;
+  isMutationLocked: () => boolean;
   /** Returns false rather than dropping unacknowledged state unless discard is explicit. */
   dispose: (discard?: boolean) => boolean;
   getState: () => Store;
@@ -78,7 +81,11 @@ export const createSnookerStore = (
     }
   }
 
-  const { subscribe, set, update } = writable<Store>({ ...initial, currentState });
+  const { subscribe, set, update } = writable<Store>({
+    ...initial,
+    currentState,
+    mutationsLocked: false,
+  });
   const canPersist = options.canPersist ?? true;
   const saveState = options.saveState ?? writeRemoteState;
   const saveDelayMs = options.saveDelayMs ?? 1_000;
@@ -88,6 +95,7 @@ export const createSnookerStore = (
   let savedVersion = 0;
   let saveTimeout: ReturnType<typeof setTimeout> | undefined;
   let savePromise: Promise<void> | null = null;
+  let mutationLockCount = 0;
   let disposed = false;
 
   const persistedSnapshot = (store: Store): PersistedGame => ({
@@ -156,6 +164,7 @@ export const createSnookerStore = (
 
   const actions = {
     handlePot: (color: ColorName, points: number) => {
+      if (mutationLockCount > 0 || disposed) return;
       const logCtx = { ...modLogCtx, fn: 'handlePot', params: { color, points } };
       update((store) => {
         if (store.currentState.isOver || store.currentState.isRespot) return store;
@@ -173,6 +182,7 @@ export const createSnookerStore = (
     },
 
     handleMiss: () => {
+      if (mutationLockCount > 0 || disposed) return;
       update((store) => {
         if (store.currentState.isOver || store.currentState.isRespot) return store;
         return appendEvent(store, { type: 'MISS', player: store.currentState.currentPlayer });
@@ -180,6 +190,7 @@ export const createSnookerStore = (
     },
 
     handleFoul: (points: FoulPoints, lostBall: boolean, retakeShot: boolean) => {
+      if (mutationLockCount > 0 || disposed) return;
       update((store) => {
         if (
           store.currentState.isOver ||
@@ -200,6 +211,7 @@ export const createSnookerStore = (
     },
 
     tossForRespot: () => {
+      if (mutationLockCount > 0 || disposed) return;
       update((store) => {
         if (
           store.currentState.isOver ||
@@ -216,6 +228,7 @@ export const createSnookerStore = (
     },
 
     chooseRespotTurn: (goFirst: boolean) => {
+      if (mutationLockCount > 0 || disposed) return;
       update((store) => {
         if (
           store.currentState.isOver ||
@@ -242,6 +255,7 @@ export const createSnookerStore = (
     },
 
     resetGame: async () => {
+      if (mutationLockCount > 0 || disposed) return;
       if (currentStore.creatorId && currentStore.participants) {
         await actions.flush();
         const opponent = currentStore.participants.find(
@@ -259,12 +273,14 @@ export const createSnookerStore = (
         gameId: createLongNameId(),
         events: [],
         currentState: createInitialState(),
+        mutationsLocked: false,
       };
       set(newStore);
       pushState(`/game/${newStore.gameId}`, {});
     },
 
     undoLastEvent: () => {
+      if (mutationLockCount > 0 || disposed) return;
       update((store) => {
         const events = store.events.slice(0, -1);
         let nextState = events.reduce(
@@ -281,6 +297,20 @@ export const createSnookerStore = (
     isDirty: () => canPersist && savedVersion < changeVersion,
 
     isSaveInFlight: () => savePromise !== null,
+
+    lockMutations: () => {
+      mutationLockCount += 1;
+      if (!disposed && mutationLockCount === 1) set({ ...currentStore, mutationsLocked: true });
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        mutationLockCount = Math.max(0, mutationLockCount - 1);
+        if (!disposed && mutationLockCount === 0) set({ ...currentStore, mutationsLocked: false });
+      };
+    },
+
+    isMutationLocked: () => mutationLockCount > 0,
 
     dispose: (discard = false) => {
       if (disposed) return true;

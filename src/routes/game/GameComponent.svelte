@@ -19,6 +19,7 @@
   const game = $derived($store.currentState);
   const playerNames = $derived(playerNamesForGame($store));
   const colorsOn = $derived(getColors().slice(-game.colorsRemaining));
+  const actionsLocked = $derived(!canScore || $store.mutationsLocked);
   let showFoulDialog = $state(false);
   let startingNext = $state(false);
   let nextGameError = $state('');
@@ -100,7 +101,7 @@
       {playerNames}
       onUndo={() => store.undoLastEvent()}
       onNewGame={startNextGame}
-      actionsDisabled={!canScore || startingNext}
+      actionsDisabled={actionsLocked || startingNext}
     />
     {#if nextGameError}<p class="text-sm text-red-700" role="alert">{nextGameError}</p>{/if}
   {:else}
@@ -113,7 +114,7 @@
             <button
               class="rounded bg-blue-500 p-2 text-white hover:bg-blue-600"
               onclick={() => store.tossForRespot()}
-              disabled={!canScore}
+              disabled={actionsLocked}
             >
               Toss coin for re-spot
             </button>
@@ -124,14 +125,14 @@
                 <button
                   class="rounded bg-green-500 p-2 text-white hover:bg-green-600"
                   onclick={() => store.chooseRespotTurn(true)}
-                  disabled={!canScore}
+                  disabled={actionsLocked}
                 >
                   Go First
                 </button>
                 <button
                   class="rounded bg-green-500 p-2 text-white hover:bg-green-600"
                   onclick={() => store.chooseRespotTurn(false)}
-                  disabled={!canScore}
+                  disabled={actionsLocked}
                 >
                   Go Second
                 </button>
@@ -150,7 +151,7 @@
             <button
               class="rounded p-2 text-white {colors.red.bg}"
               onclick={() => store.handlePot('red', 1)}
-              disabled={!canScore || game.redsRemaining === 0}
+              disabled={actionsLocked || game.redsRemaining === 0}
             >
               Red
             </button>
@@ -159,7 +160,7 @@
               <button
                 class="rounded p-2 text-white {bg}"
                 onclick={() => store.handlePot(color, points)}
-                disabled={!canScore}
+                disabled={actionsLocked}
               >
                 {color} ({points})
               </button>
@@ -172,7 +173,7 @@
           <button
             class="rounded bg-gray-500 p-3 text-white hover:bg-gray-600"
             onclick={() => store.handleMiss()}
-            disabled={!canScore}
+            disabled={actionsLocked}
           >
             Miss
           </button>
@@ -181,7 +182,7 @@
             onclick={() => {
               showFoulDialog = true;
             }}
-            disabled={!canScore}
+            disabled={actionsLocked}
           >
             Foul
           </button>
@@ -193,7 +194,7 @@
       events={$store.events}
       {playerNames}
       onUndo={store.undoLastEvent}
-      undoDisabled={!canScore}
+      undoDisabled={actionsLocked}
     />
   {/if}
   <CopyableGameId gameId={$store.gameId} />
@@ -202,6 +203,7 @@
 {#if showFoulDialog && !game.isRespot && !game.isOver}
   <FoulDialogue
     {store}
+    disabled={actionsLocked}
     onClose={() => {
       showFoulDialog = false;
     }}

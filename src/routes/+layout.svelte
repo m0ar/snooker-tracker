@@ -15,7 +15,13 @@
 
   const navigationGuard = createNavigationSaveGuard(
     activeGameSave,
-    async (destination) => void (await goto(destination)),
+    async (intent) => {
+      if (intent.type === 'popstate' && intent.delta !== undefined) {
+        history.go(intent.delta);
+        return;
+      }
+      await goto(intent.destination ?? '/');
+    },
     () => {
       navigationSaveError = 'The game could not be saved. Navigation was cancelled; try again.';
     },
@@ -23,9 +29,12 @@
 
   beforeNavigate((navigation) => {
     navigationGuard.handle({
-      destination: navigation.to?.url.href ?? '/',
+      type: navigation.type,
+      destination: navigation.to?.url.href ?? null,
+      delta: navigation.delta,
       willUnload: navigation.willUnload,
       cancel: navigation.cancel,
+      complete: navigation.complete,
     });
   });
 
@@ -55,7 +64,10 @@
         if (!response.ok) {
           if (response.status === 503) {
             await invalidateAll();
-            await goto('/');
+            await navigationGuard.runBypassed(
+              { type: 'goto', destination: '/' },
+              async () => void (await goto('/')),
+            );
             logoutError =
               'Signed out on this device, but server-side revocation could not be confirmed. Try again later.';
             return;
@@ -63,7 +75,10 @@
           throw new Error('logout failed');
         }
         await invalidateAll();
-        await goto('/');
+        await navigationGuard.runBypassed(
+          { type: 'goto', destination: '/' },
+          async () => void (await goto('/')),
+        );
       });
     } catch {
       logoutError = gameSaved
