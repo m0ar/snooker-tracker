@@ -78,7 +78,6 @@ export const POST: RequestHandler = async ({ request, params, platform, locals }
         creatorId: locals.user.id,
         expectedRevision: game.revision!,
         events: game.events,
-        state: replayed.state,
         now: Date.now(),
       });
       switch (result.outcome) {

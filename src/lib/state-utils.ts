@@ -244,39 +244,60 @@ export const calculateScoreBreakdown = (
   return { ownPots, opponentFouls };
 };
 
+export interface BreakStats {
+  longestPotChains: [number, number];
+  highestBreaks: [number, number];
+}
+
+/**
+ * Derives break statistics from a legal event log without browser or store dependencies.
+ * A non-pot ends the current break, including a foul with a retake. Remembering the potter
+ * explicitly is important: the actor on the event that ends a break need not own that break.
+ */
+export const calculateBreakStats = (events: GameEvent[]): BreakStats => {
+  const longestPotChains: [number, number] = [0, 0];
+  const highestBreaks: [number, number] = [0, 0];
+  let breakPlayer: Player | undefined;
+  let currentPotChain = 0;
+  let currentBreakScore = 0;
+
+  const finishBreak = () => {
+    if (breakPlayer === undefined) return;
+    longestPotChains[breakPlayer] = Math.max(longestPotChains[breakPlayer], currentPotChain);
+    highestBreaks[breakPlayer] = Math.max(highestBreaks[breakPlayer], currentBreakScore);
+    breakPlayer = undefined;
+    currentPotChain = 0;
+    currentBreakScore = 0;
+  };
+
+  for (const event of events) {
+    if (event.type !== 'POT') {
+      finishBreak();
+      continue;
+    }
+
+    // Legal replay keeps every pot in a break on one player. This guard also keeps this pure
+    // helper player-correct if it is called with an independently constructed event sequence.
+    if (breakPlayer !== undefined && breakPlayer !== event.player) finishBreak();
+    breakPlayer = event.player;
+    currentPotChain += 1;
+    currentBreakScore += event.points;
+  }
+  finishBreak();
+
+  return { longestPotChains, highestBreaks };
+};
+
 export const addEndGameStatsToState = (store: {
   currentState: GameState;
   events: GameEvent[];
 }): GameState => {
-  const state = store.currentState;
-  const newState = { ...state };
-  const longestBreaks = [0, 0];
-  const highestBreaks = [0, 0];
-  let currentBreakLength = 0;
-  let currentBreakScore = 0;
-
-  for (const event of store.events) {
-    if (event.type === 'POT') {
-      currentBreakLength += 1;
-      currentBreakScore += event.points;
-    } else {
-      longestBreaks[event.player] = Math.max(longestBreaks[event.player], currentBreakLength);
-      highestBreaks[event.player] = Math.max(highestBreaks[event.player], currentBreakScore);
-      currentBreakLength = 0;
-      currentBreakScore = 0;
-    }
-  }
-
-  // Tally up the last break if we ended with a pot, as the loop only does so on non-pot events
-  const lastEvent = store.events.at(-1);
-  if (lastEvent?.type === 'POT') {
-    longestBreaks[lastEvent.player] = Math.max(longestBreaks[lastEvent.player], currentBreakLength);
-    highestBreaks[lastEvent.player] = Math.max(highestBreaks[lastEvent.player], currentBreakScore);
-  }
-
-  newState.longestBreaks = [longestBreaks[0], longestBreaks[1]];
-  newState.highestBreaks = [highestBreaks[0], highestBreaks[1]];
-  return newState;
+  const stats = calculateBreakStats(store.events);
+  return {
+    ...store.currentState,
+    longestBreaks: stats.longestPotChains,
+    highestBreaks: stats.highestBreaks,
+  };
 };
 
 export const updateStateWithPot = (

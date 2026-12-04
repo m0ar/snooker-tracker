@@ -54,7 +54,7 @@ client address during server-side Cloudflare Siteverify validation and permits o
 verification without clearing the account throttle first. Cloudflare Siteverify enforces the
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Only a successful password verification clears the account counter.
-Apply all migrations through `0003_tracked_games.sql` before deploying these handlers.
+Apply all migrations through `0004_completed_game_results.sql` before deploying these handlers.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
@@ -112,6 +112,24 @@ from that replay. Logs remain limited to 1,000 events. The 256 KiB request limit
 streaming bytes (including chunked or falsely declared bodies), before fatal UTF-8 decoding and
 JSON parsing. Deploy the schema migration before application code because tracked creation returns
 `503` if the D1 table/binding is unavailable.
+
+Migration `0004_completed_game_results.sql` adds queryable final scores, winner slot and stable user
+ID, each player's longest consecutive-pot chain and highest points break, and completion time to the
+same authoritative row. The migration rebuilds `tracked_games` to add cross-column consistency
+checks and history/head-to-head indexes. Existing active rows retain null result fields. Existing
+completed rows are backfilled from their server-derived `state_json` and `events_json`; because the
+old schema had no completion timestamp, their `updated_at` is used as the historical best estimate.
+Apply `0004` before deploying result-writing code.
+
+A tracked save writes events, replayed state, status, revision, and all result fields in one
+creator-and-expected-revision compare-and-swap. Result scores and break metrics are always computed
+from the replayed event log, never from request state. The first active-to-completed transition sets
+`completed_at`; another valid save of that completed snapshot preserves it. Undoing the terminal
+event legitimately returns the row to active and atomically clears every result field and
+`completed_at`. A later legal completion writes one replacement result and a new completion time on
+the same game row. Reads replay and re-check stored state and result values, failing closed on any
+mismatch. KV-only and forged/pre-cutover games never enter this path and remain ineligible for
+results. No aggregate statistics API or page is provided yet.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview

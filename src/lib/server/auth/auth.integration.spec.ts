@@ -15,6 +15,7 @@ import { POST as createTrackedGame } from '../../../routes/api/game/+server';
 import { GET as searchUsers } from '../../../routes/api/users/search/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
 import { _clearLocalGameStore, _putRawLocalGame, putStoredGame } from '../game/storage';
+import { replayGameEvents } from '$lib/state-utils';
 import { getTrackedGame } from '../game/data';
 import { _createLoginHandler, POST as login } from '../../../routes/api/auth/login/+server';
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
@@ -138,6 +139,16 @@ function withFailingSessionDeletion(source: D1Database): D1Database {
       return statement;
     },
   } as unknown as D1Database;
+}
+
+async function applyMigration(target: MiniflareD1, migration: string): Promise<void> {
+  const sql = await readFile(new URL(migration, import.meta.url), 'utf8');
+  const statements = sql
+    .replace(/^--.*$/gm, '')
+    .split(';')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  for (const statement of statements) await target.prepare(statement).run();
 }
 
 class MiniflareD1 {
@@ -353,6 +364,37 @@ async function createGameForTests(): Promise<{
   };
 }
 
+interface StoredResultRow {
+  events_json: string;
+  state_json: string;
+  revision: number;
+  status: string;
+  player_one_score: number | null;
+  player_two_score: number | null;
+  winner_slot: number | null;
+  winner_id: string | null;
+  player_one_longest_pot_chain: number | null;
+  player_two_longest_pot_chain: number | null;
+  player_one_highest_break: number | null;
+  player_two_highest_break: number | null;
+  completed_at: number | null;
+}
+
+async function storedResult(gameId: string): Promise<StoredResultRow> {
+  const row = await database
+    .prepare(
+      `SELECT events_json, state_json, revision, status,
+              player_one_score, player_two_score, winner_slot, winner_id,
+              player_one_longest_pot_chain, player_two_longest_pot_chain,
+              player_one_highest_break, player_two_highest_break, completed_at
+       FROM tracked_games WHERE game_id = ?`,
+    )
+    .bind(gameId)
+    .first<StoredResultRow>();
+  if (!row) throw new Error('Expected stored tracked game');
+  return row;
+}
+
 function saveEventFor(gameId: string, body: unknown): RequestEvent {
   return {
     request: new Request(`${origin}/api/game/${gameId}`, {
@@ -411,14 +453,9 @@ beforeAll(async () => {
     '../../../../migrations/0001_auth.sql',
     '../../../../migrations/0002_auth_rate_limits.sql',
     '../../../../migrations/0003_tracked_games.sql',
+    '../../../../migrations/0004_completed_game_results.sql',
   ]) {
-    const sql = await readFile(new URL(migration, import.meta.url), 'utf8');
-    const statements = sql
-      .replace(/^--.*$/gm, '')
-      .split(';')
-      .map((value) => value.trim())
-      .filter(Boolean);
-    for (const statement of statements) await database.prepare(statement).run();
+    await applyMigration(database, migration);
   }
   passwordRecord = await hashPassword(validPassword);
 });
@@ -1190,6 +1227,122 @@ describe('safe user discovery and tracked games', () => {
     expect(JSON.parse(row!.state_json)).not.toHaveProperty('winner');
   });
 
+  it('backfills pre-0004 completed rows from authoritative state and events', async () => {
+    const migrationMiniflare = new Miniflare({
+      modules: true,
+      script: D1_BRIDGE_WORKER,
+      compatibilityDate: '2024-11-01',
+      d1Databases: { DB: 'result-migration-tests' },
+    });
+    const migrationDatabase = new MiniflareD1(migrationMiniflare);
+    try {
+      for (const migration of [
+        '../../../../migrations/0001_auth.sql',
+        '../../../../migrations/0002_auth_rate_limits.sql',
+        '../../../../migrations/0003_tracked_games.sql',
+      ]) {
+        await applyMigration(migrationDatabase, migration);
+      }
+      for (const [id, username] of [
+        ['creator-id', 'Creator'],
+        ['opponent-id', 'Opponent'],
+      ]) {
+        await migrationDatabase
+          .prepare(
+            `INSERT INTO users (
+               id, username, normalized_username, password_hash, password_salt,
+               password_iterations, password_algorithm, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
+          )
+          .bind(
+            id,
+            username,
+            username.toLowerCase(),
+            passwordRecord.passwordHash,
+            passwordRecord.passwordSalt,
+            passwordRecord.passwordIterations,
+            passwordRecord.passwordAlgorithm,
+          )
+          .run();
+      }
+      const terminal = eventsAtFinalBlack(20);
+      appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+      const replayed = replayGameEvents(terminal);
+      if (!replayed.ok) throw new Error('Expected legal migration fixture');
+      await migrationDatabase
+        .prepare(
+          `INSERT INTO tracked_games (
+             game_id, creator_id, player_one_id, player_one_username,
+             player_two_id, player_two_username, events_json, state_json,
+             revision, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 4, 'completed', 100, 123)`,
+        )
+        .bind(
+          'completed-before-results',
+          'creator-id',
+          'creator-id',
+          'Creator',
+          'opponent-id',
+          'Opponent',
+          JSON.stringify(terminal),
+          JSON.stringify(replayed.state),
+        )
+        .run();
+
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0004_completed_game_results.sql',
+      );
+      const row = await migrationDatabase
+        .prepare(
+          `SELECT revision, status, player_one_score, player_two_score, winner_slot, winner_id,
+                  player_one_longest_pot_chain, player_two_longest_pot_chain,
+                  player_one_highest_break, player_two_highest_break, completed_at
+           FROM tracked_games WHERE game_id = ?`,
+        )
+        .bind('completed-before-results')
+        .first<Omit<StoredResultRow, 'events_json' | 'state_json'>>();
+      expect(row).toEqual({
+        revision: 4,
+        status: 'completed',
+        player_one_score: 147,
+        player_two_score: 140,
+        winner_slot: 0,
+        winner_id: 'creator-id',
+        player_one_longest_pot_chain: 36,
+        player_two_longest_pot_chain: 0,
+        player_one_highest_break: 147,
+        player_two_highest_break: 0,
+        completed_at: 123,
+      });
+    } finally {
+      await migrationMiniflare.dispose();
+    }
+  });
+
+  it('persists exact server-derived results when the final event is a pot', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(25_000);
+    const { gameId, game } = await createGameForTests();
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+
+    const saved = (await saveGame(saveEventFor(gameId, { ...game, events: terminal }))) as Response;
+    expect(saved.status).toBe(200);
+    expect(await storedResult(gameId)).toMatchObject({
+      revision: 1,
+      status: 'completed',
+      player_one_score: 147,
+      player_two_score: 140,
+      winner_slot: 0,
+      winner_id: 'creator-id',
+      player_one_longest_pot_chain: 36,
+      player_two_longest_pot_chain: 0,
+      player_one_highest_break: 147,
+      player_two_highest_break: 0,
+      completed_at: 25_000,
+    });
+  });
+
   it('persists terminal final-black and respotted-black fouls and rejects following events', async () => {
     const { gameId, game } = await createGameForTests();
     const terminal = eventsAtFinalBlack(20);
@@ -1202,12 +1355,20 @@ describe('safe user discovery and tracked games', () => {
     });
     const saved = (await saveGame(saveEventFor(gameId, { ...game, events: terminal }))) as Response;
     expect(saved.status).toBe(200);
-    const row = await database
-      .prepare('SELECT state_json, status, revision FROM tracked_games WHERE game_id = ?')
-      .bind(gameId)
-      .first<{ state_json: string; status: string; revision: number }>();
-    expect(row).toMatchObject({ status: 'completed', revision: 1 });
-    expect(JSON.parse(row!.state_json)).toMatchObject({ isOver: true, winner: 1 });
+    const row = await storedResult(gameId);
+    expect(row).toMatchObject({
+      status: 'completed',
+      revision: 1,
+      player_one_score: 140,
+      player_two_score: 147,
+      winner_slot: 1,
+      winner_id: 'opponent-id',
+      player_one_longest_pot_chain: 35,
+      player_two_longest_pot_chain: 0,
+      player_one_highest_break: 140,
+      player_two_highest_break: 0,
+    });
+    expect(JSON.parse(row.state_json)).toMatchObject({ isOver: true, winner: 1 });
 
     appendGameEvent(terminal, { type: 'MISS', player: 0 });
     expect(
@@ -1235,12 +1396,19 @@ describe('safe user discovery and tracked games', () => {
       saveEventFor(respot.gameId, { ...respot.game, events: respotEvents }),
     )) as Response;
     expect(respotSaved.status).toBe(200);
-    const respotRow = await database
-      .prepare('SELECT state_json, status FROM tracked_games WHERE game_id = ?')
-      .bind(respot.gameId)
-      .first<{ state_json: string; status: string }>();
-    expect(respotRow?.status).toBe('completed');
-    expect(JSON.parse(respotRow!.state_json)).toMatchObject({
+    const respotRow = await storedResult(respot.gameId);
+    expect(respotRow).toMatchObject({
+      status: 'completed',
+      player_one_score: 147,
+      player_two_score: 154,
+      winner_slot: 1,
+      winner_id: 'opponent-id',
+      player_one_longest_pot_chain: 36,
+      player_two_longest_pot_chain: 0,
+      player_one_highest_break: 147,
+      player_two_highest_break: 0,
+    });
+    expect(JSON.parse(respotRow.state_json)).toMatchObject({
       scores: [147, 154],
       isOver: true,
       winner: 1,
@@ -1254,6 +1422,113 @@ describe('safe user discovery and tracked games', () => {
         )) as Response
       ).status,
     ).toBe(400);
+  });
+
+  it('allows one same-revision completion and leaves stale retries unable to mutate it', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(30_000);
+    const { gameId, game } = await createGameForTests();
+    const finalPot = eventsAtFinalBlack(20);
+    appendGameEvent(finalPot, { type: 'POT', player: 0, color: 'black', points: 7 });
+    const finalFoul = eventsAtFinalBlack(20);
+    appendGameEvent(finalFoul, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: false,
+    });
+
+    const responses = await Promise.all(
+      [finalPot, finalFoul].map(
+        async (events) => (await saveGame(saveEventFor(gameId, { ...game, events }))) as Response,
+      ),
+    );
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+    const beforeRetry = await storedResult(gameId);
+    expect(beforeRetry).toMatchObject({ revision: 1, status: 'completed', completed_at: 30_000 });
+
+    vi.mocked(Date.now).mockReturnValue(40_000);
+    const stale = (await saveGame(
+      saveEventFor(gameId, { ...game, events: responses[0].status === 200 ? finalFoul : finalPot }),
+    )) as Response;
+    expect(stale.status).toBe(409);
+    expect(await storedResult(gameId)).toEqual(beforeRetry);
+  });
+
+  it('atomically clears results on undo and replaces them once on recompletion', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(50_000);
+    const { gameId, game } = await createGameForTests();
+    const activeAtBlack = eventsAtFinalBlack(20);
+    const finalPot = [...activeAtBlack];
+    appendGameEvent(finalPot, { type: 'POT', player: 0, color: 'black', points: 7 });
+    expect(
+      ((await saveGame(saveEventFor(gameId, { ...game, events: finalPot }))) as Response).status,
+    ).toBe(200);
+    expect(await storedResult(gameId)).toMatchObject({
+      revision: 1,
+      winner_slot: 0,
+      completed_at: 50_000,
+    });
+
+    now.mockReturnValue(60_000);
+    expect(
+      (
+        (await saveGame(
+          saveEventFor(gameId, { ...game, revision: 1, events: activeAtBlack }),
+        )) as Response
+      ).status,
+    ).toBe(200);
+    expect(await storedResult(gameId)).toMatchObject({
+      revision: 2,
+      status: 'active',
+      player_one_score: null,
+      player_two_score: null,
+      winner_slot: null,
+      winner_id: null,
+      player_one_longest_pot_chain: null,
+      player_two_longest_pot_chain: null,
+      player_one_highest_break: null,
+      player_two_highest_break: null,
+      completed_at: null,
+    });
+
+    const finalFoul = [...activeAtBlack];
+    appendGameEvent(finalFoul, {
+      type: 'FOUL',
+      player: 0,
+      points: 7,
+      lostBall: false,
+      retakeShot: false,
+    });
+    now.mockReturnValue(70_000);
+    expect(
+      (
+        (await saveGame(
+          saveEventFor(gameId, { ...game, revision: 2, events: finalFoul }),
+        )) as Response
+      ).status,
+    ).toBe(200);
+    expect(await storedResult(gameId)).toMatchObject({
+      revision: 3,
+      status: 'completed',
+      player_one_score: 140,
+      player_two_score: 147,
+      winner_slot: 1,
+      winner_id: 'opponent-id',
+      player_one_longest_pot_chain: 35,
+      player_one_highest_break: 140,
+      completed_at: 70_000,
+    });
+
+    now.mockReturnValue(80_000);
+    expect(
+      (
+        (await saveGame(
+          saveEventFor(gameId, { ...game, revision: 3, events: finalFoul }),
+        )) as Response
+      ).status,
+    ).toBe(200);
+    expect(await storedResult(gameId)).toMatchObject({ revision: 4, completed_at: 70_000 });
   });
 
   it('allows exactly one concurrent real-D1 compare-and-swap winner', async () => {
@@ -1287,12 +1562,26 @@ describe('safe user discovery and tracked games', () => {
     expect(JSON.parse(row!.events_json)).toEqual(candidates[winner]);
   });
 
-  it('fails closed when persisted tracked status disagrees with replayed state', async () => {
-    const { gameId } = await createGameForTests();
+  it('constrains inconsistent status and fails closed on a forged stored result', async () => {
+    const { gameId, game } = await createGameForTests();
+    await expect(
+      database
+        .prepare("UPDATE tracked_games SET status = 'completed' WHERE game_id = ?")
+        .bind(gameId)
+        .run(),
+    ).rejects.toThrow('CHECK constraint failed');
+
+    const terminal = eventsAtFinalBlack(20);
+    appendGameEvent(terminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+    const saved = (await saveGame(saveEventFor(gameId, { ...game, events: terminal }))) as Response;
+    expect(saved.status).toBe(200);
     await database
-      .prepare("UPDATE tracked_games SET status = 'completed' WHERE game_id = ?")
+      .prepare(
+        'UPDATE tracked_games SET player_one_highest_break = player_one_highest_break - 1 WHERE game_id = ?',
+      )
       .bind(gameId)
       .run();
+
     const loaded = (await getGame({
       params: { id: gameId },
       platform: { env: { HISTORY_DB: database.asDatabase() } },
@@ -1416,5 +1705,18 @@ describe('safe user discovery and tracked games', () => {
       platform: { env: { HISTORY_DB: database.asDatabase() } },
     } as unknown as RequestEvent)) as Response;
     expect(await forgedLoaded.json()).toEqual({ gameId: 'forged-kv-frame', events: [] });
+
+    const legacyTerminal = eventsAtFinalBlack(20);
+    appendGameEvent(legacyTerminal, { type: 'POT', player: 0, color: 'black', points: 7 });
+    const legacyCompletionEvent = requestFor({
+      gameId: 'legacy-frame',
+      events: legacyTerminal,
+    });
+    legacyCompletionEvent.platform = { env: { HISTORY_DB: database.asDatabase() } } as never;
+    expect(((await saveGame(legacyCompletionEvent)) as Response).status).toBe(200);
+    const trackedRows = await database
+      .prepare('SELECT COUNT(*) AS count FROM tracked_games')
+      .first<{ count: number }>();
+    expect(trackedRows?.count).toBe(0);
   });
 });

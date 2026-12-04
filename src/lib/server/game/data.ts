@@ -1,4 +1,4 @@
-import { createInitialState, replayGameEvents } from '$lib/state-utils';
+import { calculateBreakStats, createInitialState, replayGameEvents } from '$lib/state-utils';
 import type { GameEvent, GameState, PersistedGame } from '$lib/types';
 import type { D1Database } from '@cloudflare/workers-types';
 
@@ -13,6 +13,39 @@ interface TrackedGameRow {
   state_json: string;
   revision: number;
   status: string;
+  player_one_score: number | null;
+  player_two_score: number | null;
+  winner_slot: number | null;
+  winner_id: string | null;
+  player_one_longest_pot_chain: number | null;
+  player_two_longest_pot_chain: number | null;
+  player_one_highest_break: number | null;
+  player_two_highest_break: number | null;
+  completed_at: number | null;
+}
+
+interface CompletedGameResult {
+  scores: [number, number];
+  winnerSlot: 0 | 1;
+  longestPotChains: [number, number];
+  highestBreaks: [number, number];
+}
+
+function deriveCompletedGameResult(
+  events: GameEvent[],
+  state: GameState,
+): CompletedGameResult | null {
+  if (!state.isOver) return null;
+  if (state.winner !== 0 && state.winner !== 1) {
+    throw new Error('Completed authoritative game has no winner');
+  }
+  const breaks = calculateBreakStats(events);
+  return {
+    scores: [state.scores[0], state.scores[1]],
+    winnerSlot: state.winner,
+    longestPotChains: breaks.longestPotChains,
+    highestBreaks: breaks.highestBreaks,
+  };
 }
 
 function primary(database: D1Database): D1Database {
@@ -42,6 +75,31 @@ function rowToGame(row: TrackedGameRow): PersistedGame {
   ) {
     throw new Error('Authoritative game state failed provenance validation');
   }
+
+  const result = deriveCompletedGameResult(events as GameEvent[], replayed.state);
+  const resultIsValid = result
+    ? row.player_one_score === result.scores[0] &&
+      row.player_two_score === result.scores[1] &&
+      row.winner_slot === result.winnerSlot &&
+      row.winner_id === (result.winnerSlot === 0 ? row.player_one_id : row.player_two_id) &&
+      row.player_one_longest_pot_chain === result.longestPotChains[0] &&
+      row.player_two_longest_pot_chain === result.longestPotChains[1] &&
+      row.player_one_highest_break === result.highestBreaks[0] &&
+      row.player_two_highest_break === result.highestBreaks[1] &&
+      typeof row.completed_at === 'number' &&
+      Number.isSafeInteger(row.completed_at) &&
+      row.completed_at >= 0
+    : row.player_one_score === null &&
+      row.player_two_score === null &&
+      row.winner_slot === null &&
+      row.winner_id === null &&
+      row.player_one_longest_pot_chain === null &&
+      row.player_two_longest_pot_chain === null &&
+      row.player_one_highest_break === null &&
+      row.player_two_highest_break === null &&
+      row.completed_at === null;
+  if (!resultIsValid) throw new Error('Authoritative game result failed provenance validation');
+
   return {
     gameId: row.game_id,
     events: events as GameEvent[],
@@ -61,7 +119,10 @@ export async function getTrackedGame(
   const row = await primary(database)
     .prepare(
       `SELECT game_id, creator_id, player_one_id, player_one_username,
-              player_two_id, player_two_username, events_json, state_json, revision, status
+              player_two_id, player_two_username, events_json, state_json, revision, status,
+              player_one_score, player_two_score, winner_slot, winner_id,
+              player_one_longest_pot_chain, player_two_longest_pot_chain,
+              player_one_highest_break, player_two_highest_break, completed_at
        FROM tracked_games WHERE game_id = ?`,
     )
     .bind(gameId)
@@ -117,21 +178,46 @@ export async function updateTrackedGame(
     creatorId: string;
     expectedRevision: number;
     events: GameEvent[];
-    state: GameState;
     now: number;
   },
 ): Promise<TrackedUpdateResult> {
+  // Replay again at the persistence boundary: neither state nor result values are accepted from
+  // the request handler or browser, even if another caller is added later.
+  const replayed = replayGameEvents(input.events);
+  if (!replayed.ok) throw new Error('Invalid authoritative game events');
+  const completed = deriveCompletedGameResult(input.events, replayed.state);
+  const status = completed ? 'completed' : 'active';
+  const winnerSlot = completed?.winnerSlot ?? null;
   const result = await database
     .prepare(
       `UPDATE tracked_games
        SET events_json = ?, state_json = ?, revision = revision + 1,
-           status = ?, updated_at = ?
+           status = ?, updated_at = ?,
+           player_one_score = ?, player_two_score = ?, winner_slot = ?,
+           winner_id = CASE ? WHEN 0 THEN player_one_id WHEN 1 THEN player_two_id END,
+           player_one_longest_pot_chain = ?, player_two_longest_pot_chain = ?,
+           player_one_highest_break = ?, player_two_highest_break = ?,
+           completed_at = CASE
+             WHEN ? = 'completed' THEN
+               CASE WHEN status = 'completed' THEN completed_at ELSE ? END
+             ELSE NULL
+           END
        WHERE game_id = ? AND creator_id = ? AND revision = ?`,
     )
     .bind(
       JSON.stringify(input.events),
-      stateJson(input.state),
-      input.state.isOver ? 'completed' : 'active',
+      stateJson(replayed.state),
+      status,
+      input.now,
+      completed?.scores[0] ?? null,
+      completed?.scores[1] ?? null,
+      winnerSlot,
+      winnerSlot,
+      completed?.longestPotChains[0] ?? null,
+      completed?.longestPotChains[1] ?? null,
+      completed?.highestBreaks[0] ?? null,
+      completed?.highestBreaks[1] ?? null,
+      status,
       input.now,
       input.gameId,
       input.creatorId,
