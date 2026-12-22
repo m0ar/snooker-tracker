@@ -37,6 +37,9 @@ resource "cloudflare_pages_project" "snooker" {
       kv_namespaces = {
         GAME_STATES = cloudflare_workers_kv_namespace.ongoing_games.id
       }
+      d1_databases = {
+        DB = cloudflare_d1_database.snooker.id
+      }
     }
   }
 }

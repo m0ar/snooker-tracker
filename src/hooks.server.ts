@@ -1,0 +1,36 @@
+import type { Handle } from '@sveltejs/kit';
+import { dev } from '$app/environment';
+import { getSessionUser, SESSION_COOKIE } from '$lib/server/session';
+
+let devDatabase: Promise<D1Database | undefined> | undefined;
+
+// vite dev has no platform, so borrow the local database from wrangler
+function getDevDatabase() {
+  devDatabase ??= import('wrangler')
+    .then(({ getPlatformProxy }) =>
+      getPlatformProxy<{ DB: D1Database }>({ configPath: 'wrangler.dev.toml' }),
+    )
+    .then((proxy) => proxy.env.DB)
+    .catch((err) => {
+      console.error('Failed to open the local database:', err);
+      return undefined;
+    });
+  return devDatabase;
+}
+
+export const handle: Handle = async ({ event, resolve }) => {
+  event.locals.db = dev ? await getDevDatabase() : event.platform?.env?.DB;
+  event.locals.user = null;
+
+  const token = event.cookies.get(SESSION_COOKIE);
+  if (token && event.locals.db) {
+    try {
+      event.locals.user = await getSessionUser(event.locals.db, token);
+    } catch (err) {
+      // Carry on signed out, playing must work without the database
+      console.error('Failed to look up session:', err);
+    }
+  }
+
+  return resolve(event);
+};

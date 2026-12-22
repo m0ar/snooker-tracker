@@ -16,6 +16,16 @@ Running the dev server:
 
 You can now visit [http://localhost:5173/](http://localhost:5173/), and you're off to the races! 🏇
 
+### Local database 🗄
+
+Accounts are stored in D1. To sign up and log in locally, first create the tables in your local database, which lives in `.wrangler/`:
+
+```bash
+❯ npm run db:migrate:local
+```
+
+Run it again whenever a new file shows up in [./migrations](migrations). Playing without an account works fine without it. The local binding is configured in `wrangler.dev.toml`.
+
 ## Hygiene 🚿
 
 Formatting with `prettier` and linting with `eslint`:
@@ -41,3 +51,11 @@ Run the test suite:
 Automatically deploys to Cloudflare Pages, sending `main` to [snooker.hubinette.me](https://snooker.hubinette.me) and PR branches to temporary previews.
 
 There configuration is managed in [./terraform](terraform).
+
+### Database migrations
+
+The deploy does not apply migrations, so run them yourself once `terraform apply` has created the database, and before merging code that needs a new one. Copy `wrangler.dev.toml` to `wrangler.prod.toml` (git ignores it), set `database_id` to the id of `snooker` as listed by `npx wrangler d1 list`, and then:
+
+```bash
+❯ npx wrangler d1 migrations apply snooker --remote --config wrangler.prod.toml
+```

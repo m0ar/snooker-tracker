@@ -1,9 +1,13 @@
 <script lang="ts">
+  import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
+  import type { PageData } from './$types';
 
-  let gameId: string | undefined;
-  let loading = false;
-  let error: string | undefined;
+  let { data }: { data: PageData } = $props();
+
+  let gameId: string | undefined = $state();
+  let loading = $state(false);
+  let error: string | undefined = $state();
 
   async function loadGame() {
     loading = true;
@@ -28,6 +32,18 @@
 
 <div class="mx-auto w-full max-w-md rounded-lg bg-white p-6 shadow-lg">
   <h1 class="mb-4 text-xl font-bold">Snooker Tracker</h1>
+
+  <div class="mb-4 flex items-center justify-between gap-2 text-sm">
+    {#if data.user}
+      <span>Signed in as <strong>{data.user.username}</strong></span>
+      <form method="POST" action="?/logout" use:enhance>
+        <button class="text-blue-500 hover:underline">Log out</button>
+      </form>
+    {:else}
+      <a href="/login" class="text-blue-500 hover:underline">Log in</a>
+      <a href="/signup" class="text-blue-500 hover:underline">Sign up</a>
+    {/if}
+  </div>
 
   <div class="space-y-4">
     <button
