@@ -1,18 +1,27 @@
 import { createLongNameId } from 'mnemonic-id';
 import { writable, type Writable } from 'svelte/store';
-import type { ColorName, GameState, FoulPoints, GameEvent, PersistedGame, Player } from './types';
+import type {
+  ColorName,
+  GameState,
+  FoulPoints,
+  GameEvent,
+  LoadedGame,
+  PersistedGame,
+  Player,
+} from './types';
 import {
   updateStateWithEvent,
   updateStoreWithEvent,
   validatePot,
   addEndGameStatsToState,
+  createInitialState,
+  modLogCtx,
 } from './state-utils';
 import { writeRemoteState } from './api';
+import { isPlayerGameId } from './game-id';
 import { pushState } from '$app/navigation';
 
-export const modLogCtx = {
-  module: 'snooker-store',
-};
+export { createInitialState, modLogCtx };
 
 export type Store = PersistedGame & {
   currentState: GameState;
@@ -27,25 +36,16 @@ export interface SnookerStore extends Writable<Store> {
   resetGame: () => void;
   getState: () => Store;
   undoLastEvent: () => void;
+  flush: () => void;
 }
 
-export const createInitialState = (): GameState => ({
-  currentPlayer: 0,
-  scores: [0, 0],
-  onRed: true,
-  redsRemaining: 15,
-  colorsRemaining: 6,
-  currentBreak: 0,
-  isFreeBall: false,
-  isRespot: false,
-  isOver: false,
-});
-
 export const createSnookerStore = (
-  persistedGame?: PersistedGame,
+  persistedGame?: LoadedGame,
   stateOverride?: GameState,
 ): SnookerStore => {
-  const initial = persistedGame || {
+  // The names of the players stay out of the store, and so out of what it logs
+  const { players: _, ...persisted } = persistedGame ?? {};
+  const initial: PersistedGame = (persistedGame && (persisted as PersistedGame)) || {
     gameId: createLongNameId(),
     events: [],
   };
@@ -73,18 +73,33 @@ export const createSnookerStore = (
   let currentStore: Store;
 
   let saveTimeout: NodeJS.Timeout;
+  // The delayed save, while there is one
+  let pendingSave: (() => void) | undefined;
+  let previous = { gameId: initial.gameId, isOver: currentState.isOver };
+  // Games between players are created on the server, nothing to save until they change
+  let skipSave = isPlayerGameId(initial.gameId);
   subscribe((store) => {
     currentStore = store;
     console.log('Current store:', JSON.stringify(currentStore, undefined, 2));
     clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(
-      () =>
-        writeRemoteState({
-          gameId: store.gameId,
-          events: store.events,
-        }),
-      1_000,
-    );
+    const { isOver } = store.currentState;
+    // A result must not be lost to the delay, neither when reached nor when undone
+    const immediately = store.gameId === previous.gameId && isOver !== previous.isOver;
+    previous = { gameId: store.gameId, isOver };
+    if (skipSave) {
+      skipSave = false;
+      return;
+    }
+
+    const save = () => {
+      pendingSave = undefined;
+      writeRemoteState({ gameId: store.gameId, events: store.events });
+    };
+    if (immediately) save();
+    else {
+      pendingSave = save;
+      saveTimeout = setTimeout(save, 1_000);
+    }
   });
 
   const appendEvent = (store: Store, event: Omit<GameEvent, 'timestamp' | 'sequenceNumber'>) => {
@@ -96,12 +111,16 @@ export const createSnookerStore = (
     return updateStoreWithEvent(store, newEvent);
   };
 
+  // A shot needs the game to be on, and the toss and choice of a re-spot to be done
+  const canShoot = ({ currentState }: Store) =>
+    !currentState.isOver && currentState.respotStage === undefined;
+
   const actions = {
     handlePot: (color: ColorName, points: number) => {
       const logCtx = { ...modLogCtx, fn: 'handlePot', params: { color, points } };
 
       update((store: Store) => {
-        if (!validatePot(store.currentState, color)) {
+        if (!canShoot(store) || !validatePot(store.currentState, color)) {
           console.debug({ ...logCtx, state: store }, 'invalid pot, state unchanged');
           return store;
         }
@@ -121,6 +140,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'handleMiss', params: {} };
 
       update((store: Store): Store => {
+        if (!canShoot(store)) return store;
+
         const newEvent = {
           type: 'MISS' as const,
           player: store.currentState.currentPlayer,
@@ -134,6 +155,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'handleFoul', params: { points, lostBall, retakeShot } };
 
       update((store: Store): Store => {
+        if (!canShoot(store)) return store;
+
         const newEvent = {
           type: 'FOUL' as const,
           player: store.currentState.currentPlayer,
@@ -150,6 +173,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'tossForRespot', params: {} };
 
       update((store: Store): Store => {
+        if (store.currentState.respotStage !== 'toss') return store;
+
         const newEvent = {
           type: 'RESPOT_TOSS_WINNER' as const,
           player: (Math.random() < 0.5 ? 0 : 1) as Player,
@@ -211,6 +236,13 @@ export const createSnookerStore = (
     },
 
     getState: (): Store => currentStore,
+
+    // Sends a delayed save at once, so that reopening a game between players sees it
+    flush: () => {
+      if (!pendingSave || !isPlayerGameId(currentStore.gameId)) return;
+      clearTimeout(saveTimeout);
+      pendingSave();
+    },
   };
 
   return {

@@ -21,6 +21,10 @@ Thumbs.db
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 
+# Wrangler
+.wrangler
+wrangler.prod.toml
+
 # Terraform
 .terraform
 terraform/secrets.tfvars

@@ -1,10 +1,29 @@
-import { createInitialState, modLogCtx, type Store } from './snooker-store';
+import type { Store } from './snooker-store';
 import { colors } from './types';
 import type { Player, ColorName, Color, GameState, GameEvent } from './types';
 import { exhaustiveAssert } from './util';
 
+export const modLogCtx = {
+  module: 'snooker-store',
+};
+
+export const createInitialState = (): GameState => ({
+  currentPlayer: 0,
+  scores: [0, 0],
+  onRed: true,
+  redsRemaining: 15,
+  colorsRemaining: 6,
+  currentBreak: 0,
+  isFreeBall: false,
+  isRespot: false,
+  isOver: false,
+});
+
 export const getColors = (): [ColorName, Color][] =>
   Object.entries(colors).slice(1) as [ColorName, Color][];
+
+// Once a shot is played, or the choice is made
+const noRespotStage = { respotStage: undefined, respotChoice: undefined };
 
 export const updateStateWithEvent = (
   event: GameEvent,
@@ -18,9 +37,11 @@ export const updateStateWithEvent = (
       return updateStateWithPot(state, event.color, event.points, event.player);
     }
 
+    // Shots are applied also before the toss and choice, as old games have them without either
     case 'MISS':
       return {
         ...state,
+        ...noRespotStage,
         currentPlayer: togglePlayer(state.currentPlayer),
         currentBreak: 0,
         onRed: state.redsRemaining > 0,
@@ -28,7 +49,7 @@ export const updateStateWithEvent = (
       } satisfies GameState;
 
     case 'FOUL': {
-      const newState = { ...state };
+      const newState = { ...state, ...noRespotStage };
       newState.scores[togglePlayer(state.currentPlayer)] += event.points;
 
       if (event.lostBall) {
@@ -55,15 +76,17 @@ export const updateStateWithEvent = (
       return {
         ...state,
         isRespot: true,
+        respotStage: 'choice',
         respotChoice: event.player,
       } satisfies GameState;
 
     case 'RESPOT_CHOICE':
       return {
         ...state,
+        ...noRespotStage,
         isRespot: true,
         currentPlayer: event.goFirst ? event.player : togglePlayer(event.player),
-        respotChoice: undefined,
+        currentBreak: 0,
       } satisfies GameState;
   }
 };
@@ -99,6 +122,7 @@ const maybeHandleGameEnd = (state: GameState): Partial<GameState> => {
     return {
       colorsRemaining: 1,
       isRespot: true,
+      respotStage: 'toss',
     };
   }
 
@@ -149,25 +173,26 @@ export const addEndGameStatsToState = (store: {
   const highestBreaks = [0, 0];
   let currentBreakLength = 0;
   let currentBreakScore = 0;
+  // A break belongs to whoever potted it, not necessarily to whoever acts next
+  let breaker: Player = 0;
+
+  const endBreak = () => {
+    longestBreaks[breaker] = Math.max(longestBreaks[breaker], currentBreakLength);
+    highestBreaks[breaker] = Math.max(highestBreaks[breaker], currentBreakScore);
+    currentBreakLength = 0;
+    currentBreakScore = 0;
+  };
 
   for (const event of store.events) {
+    if (event.type !== 'POT' || event.player !== breaker) endBreak();
     if (event.type === 'POT') {
+      breaker = event.player;
       currentBreakLength += 1;
       currentBreakScore += event.points;
-    } else {
-      longestBreaks[event.player] = Math.max(longestBreaks[event.player], currentBreakLength);
-      highestBreaks[event.player] = Math.max(highestBreaks[event.player], currentBreakScore);
-      currentBreakLength = 0;
-      currentBreakScore = 0;
     }
   }
-
-  // Tally up the last break if we ended with a pot, as the loop only does so on non-pot events
-  const lastEvent = store.events.at(-1);
-  if (lastEvent?.type === 'POT') {
-    longestBreaks[lastEvent.player] = Math.max(longestBreaks[lastEvent.player], currentBreakLength);
-    highestBreaks[lastEvent.player] = Math.max(highestBreaks[lastEvent.player], currentBreakScore);
-  }
+  // The game may have ended on a pot
+  endBreak();
 
   newState.longestBreaks = [longestBreaks[0], longestBreaks[1]];
   newState.highestBreaks = [highestBreaks[0], highestBreaks[1]];
@@ -180,7 +205,7 @@ export const updateStateWithPot = (
   points: number,
   player: Player,
 ): GameState => {
-  const newState = { ...state, isFreeBall: false };
+  const newState = { ...state, ...noRespotStage, isFreeBall: false };
   const isEndPhase = state.redsRemaining === 0;
 
   newState.scores[player] += points;
@@ -207,18 +232,21 @@ export const updateStateWithPot = (
   return newState;
 };
 
-export const formatEvent = (event: GameEvent): string => {
+export const playerName = (player: Player, names?: [string, string]): string =>
+  names?.[player] ?? `Player ${player + 1}`;
+
+export const formatEvent = (event: GameEvent, names?: [string, string]): string => {
   switch (event.type) {
     case 'POT':
-      return `Player ${event.player + 1} pots ${event.color}`;
+      return `${playerName(event.player, names)} pots ${event.color}`;
     case 'MISS':
-      return `Player ${event.player + 1} misses`;
+      return `${playerName(event.player, names)} misses`;
     case 'FOUL':
-      return `Player ${event.player + 1} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
+      return `${playerName(event.player, names)} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
     case 'RESPOT_TOSS_WINNER':
-      return `Player ${event.player + 1} wins respot toss`;
+      return `${playerName(event.player, names)} wins respot toss`;
     case 'RESPOT_CHOICE':
-      return `Player ${event.player + 1} chooses to go ${event.goFirst ? 'first' : 'second'}`;
+      return `${playerName(event.player, names)} chooses to go ${event.goFirst ? 'first' : 'second'}`;
     default:
       return exhaustiveAssert(event);
   }

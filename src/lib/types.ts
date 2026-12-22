@@ -7,6 +7,8 @@ export interface GameState {
   currentBreak: number;
   isFreeBall: boolean;
   isRespot: boolean;
+  // What has to happen before the next shot of a re-spot, and who won the toss
+  respotStage?: 'toss' | 'choice';
   respotChoice?: Player;
   isOver: boolean;
   winner?: Player;
@@ -18,6 +20,11 @@ export interface PersistedGame {
   gameId: string;
   events: GameEvent[];
   // Could add metadata like startTime, players, etc
+}
+
+// A game as served by the API, the players of a match also get their names
+export interface LoadedGame extends PersistedGame {
+  players?: [string, string];
 }
 
 export type GameEvent = {
@@ -51,3 +58,9 @@ export const colors = {
   pink: { points: 6, bg: 'bg-pink-600 hover:bg-pink-700' },
   black: { points: 7, bg: 'bg-black hover:bg-gray-900' },
 } as const;
+
+// A signed in user, safe to send to the client
+export interface User {
+  id: string;
+  username: string;
+}
