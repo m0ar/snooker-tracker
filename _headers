@@ -1,0 +1,15 @@
+# Cloudflare Pages applies these rules only to static responses that bypass the worker via
+# _routes.json. Dynamic pages and APIs keep the nonce-aware policy emitted by SvelteKit/hooks.
+/_app/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+
+/favicon.png
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains

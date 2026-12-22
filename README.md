@@ -222,10 +222,15 @@ diagnostics remain enabled. Every normal, authenticated, API, and fallback error
 `nosniff`, strict-origin referrer policy, a restrictive browser permissions policy, and CSP. SvelteKit
 page CSP uses framework-generated nonces/hashes and permits only this origin plus Cloudflare
 Turnstile's challenge script/frame/connect origin; `frame-ancestors 'none'`, `base-uri 'self'`, and
-`form-action 'self'` are enforced. HSTS (`max-age=31536000; includeSubDomains`) is emitted only by
-production code serving HTTPS. The direct Pages hostname and all custom hostnames must remain
-HTTPS-only at the edge; configure Cloudflare **Always Use HTTPS** before relying on HSTS, and stage
-`includeSubDomains` only where every covered hostname supports HTTPS.
+`form-action 'self'` are enforced. Dynamic HSTS (`max-age=31536000; includeSubDomains`) is emitted
+only by production code serving HTTPS. The repository-root `_headers` source adds the same baseline
+headers and a document-inert, static-only CSP to `/_app/*` and `/favicon.png`; the Cloudflare adapter
+merges its generated asset cache rules into that file. These paths are excluded from the Pages worker
+by generated `_routes.json`, so dynamic pages—including the Turnstile login flow—continue to use the
+hook/framework nonce-aware CSP rather than the static policy. The direct Pages hostname and all custom
+hostnames must remain HTTPS-only at the edge; configure Cloudflare **Always Use HTTPS** before relying
+on either dynamic or static HSTS, and stage `includeSubDomains` only where every covered hostname
+supports HTTPS.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview
@@ -260,6 +265,13 @@ Cloudflare Pages detects the repository's `.nvmrc` during dependency installatio
 builds, so the build image uses Node.js `24.23.0`. Do not configure a different `NODE_VERSION` in the
 Pages build environment; if an explicit dashboard override is required, it must also be `24.23.0`.
 The build command is `npm run build`, and the direct Cloudflare adapter writes the deployable Pages
-artifact to `.svelte-kit/cloudflare` as configured by Terraform.
+artifact to `.svelte-kit/cloudflare` as configured by Terraform. Verify a clean Pages build's static
+routing and merged security policy with:
+
+```bash
+rm -rf .svelte-kit/cloudflare
+CF_PAGES=1 npm run build
+npm run check:pages-artifact
+```
 
 The deployment configuration is managed in [./terraform](terraform).
