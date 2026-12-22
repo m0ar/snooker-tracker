@@ -29,4 +29,26 @@ describe('handle', () => {
     expect(prepare).toHaveBeenCalled();
     expect(log).toHaveBeenCalled();
   });
+
+  it.each([
+    ['some-anonymous-game', 0],
+    ['vs-player-game', 1],
+  ])('looks up the session for the API of %s %i times', async (id, lookups) => {
+    const first = vi.fn(async () => null);
+    const prepare = vi.fn(() => ({ bind: () => ({ first }) }));
+    const event = {
+      locals: {} as App.Locals,
+      platform: { env: { DB: { prepare } } },
+      cookies: { get: () => 'some-token' },
+      route: { id: '/api/game/[id]' },
+      params: { id },
+    };
+
+    await handle({
+      event: event as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: async () => new Response('ok'),
+    });
+
+    expect(prepare).toHaveBeenCalledTimes(lookups);
+  });
 });

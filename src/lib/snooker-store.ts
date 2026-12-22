@@ -6,13 +6,14 @@ import {
   updateStoreWithEvent,
   validatePot,
   addEndGameStatsToState,
+  createInitialState,
+  modLogCtx,
 } from './state-utils';
 import { writeRemoteState } from './api';
+import { isPlayerGameId } from './game-id';
 import { pushState } from '$app/navigation';
 
-export const modLogCtx = {
-  module: 'snooker-store',
-};
+export { createInitialState, modLogCtx };
 
 export type Store = PersistedGame & {
   currentState: GameState;
@@ -28,18 +29,6 @@ export interface SnookerStore extends Writable<Store> {
   getState: () => Store;
   undoLastEvent: () => void;
 }
-
-export const createInitialState = (): GameState => ({
-  currentPlayer: 0,
-  scores: [0, 0],
-  onRed: true,
-  redsRemaining: 15,
-  colorsRemaining: 6,
-  currentBreak: 0,
-  isFreeBall: false,
-  isRespot: false,
-  isOver: false,
-});
 
 export const createSnookerStore = (
   persistedGame?: PersistedGame,
@@ -73,18 +62,25 @@ export const createSnookerStore = (
   let currentStore: Store;
 
   let saveTimeout: NodeJS.Timeout;
+  let previous = { gameId: initial.gameId, isOver: currentState.isOver };
+  // Games between players are created on the server, nothing to save until they change
+  let skipSave = isPlayerGameId(initial.gameId);
   subscribe((store) => {
     currentStore = store;
     console.log('Current store:', JSON.stringify(currentStore, undefined, 2));
     clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(
-      () =>
-        writeRemoteState({
-          gameId: store.gameId,
-          events: store.events,
-        }),
-      1_000,
-    );
+    const { isOver } = store.currentState;
+    // A result must not be lost to the delay, neither when reached nor when undone
+    const immediately = store.gameId === previous.gameId && isOver !== previous.isOver;
+    previous = { gameId: store.gameId, isOver };
+    if (skipSave) {
+      skipSave = false;
+      return;
+    }
+
+    const save = () => writeRemoteState({ gameId: store.gameId, events: store.events });
+    if (immediately) save();
+    else saveTimeout = setTimeout(save, 1_000);
   });
 
   const appendEvent = (store: Store, event: Omit<GameEvent, 'timestamp' | 'sequenceNumber'>) => {

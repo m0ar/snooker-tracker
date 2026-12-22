@@ -46,12 +46,25 @@
   </div>
 
   <div class="space-y-4">
-    <button
-      class="w-full rounded bg-green-500 p-2 text-white hover:bg-green-600"
-      onclick={startNewGame}
-    >
-      New Game
-    </button>
+    <div class="flex gap-2">
+      <button
+        class="flex-1 rounded bg-green-500 p-2 text-white hover:bg-green-600"
+        onclick={startNewGame}
+      >
+        New Game
+        {#if data.user}
+          <span class="block text-xs">Not counted in statistics</span>
+        {/if}
+      </button>
+      {#if data.user}
+        <a
+          href="/match/new"
+          class="flex flex-1 items-center justify-center rounded bg-green-700 p-2 text-center text-white hover:bg-green-800"
+        >
+          New game with opponent
+        </a>
+      {/if}
+    </div>
 
     <div class="text-center">or</div>
 

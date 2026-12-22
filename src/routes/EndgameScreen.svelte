@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { calculateScoreBreakdown } from '$lib/state-utils';
-  import type { GameState, GameEvent } from '$lib/types';
+  import { calculateScoreBreakdown, playerName } from '$lib/state-utils';
+  import type { GameState, GameEvent, Player } from '$lib/types';
 
-  const { game, events, onUndo, onNewGame } = $props<{
+  const { game, events, names, onUndo, onNewGame } = $props<{
     game: GameState;
     events: GameEvent[];
+    names?: [string, string];
     onUndo: () => void;
     onNewGame: () => void;
   }>();
@@ -17,7 +18,7 @@
 
   <!-- Score visualization bars -->
   <div class="mb-4 grid grid-cols-2 gap-8">
-    {#each [0, 1] as player}
+    {#each [0, 1] as Player[] as player}
       {@const totalScore = game.scores[player]}
       {@const ownPoints = scoreBreakdown.ownPots[player]}
       {@const foulPoints = scoreBreakdown.opponentFouls[player]}
@@ -28,18 +29,19 @@
       {@const ownHeight = totalScore > 0 ? (ownPoints / totalScore) * currentBarHeight : 0}
       {@const foulHeight = totalScore > 0 ? (foulPoints / totalScore) * currentBarHeight : 0}
 
-      <div class="flex flex-col items-center rounded-lg bg-gray-50 p-4">
+      <div class="flex min-w-0 flex-col items-center rounded-lg bg-gray-50 p-4">
         <!-- Player label with trophies for winner -->
-        <div class="mb-2 flex items-center gap-2">
+        <div class="mb-2 flex max-w-full items-center gap-2">
           {#if game.winner === player}
             <div class="text-lg">🏆</div>
           {/if}
           <div
-            class="rounded-full px-3 py-1 text-sm font-bold text-white"
+            class="min-w-0 truncate rounded-full px-3 py-1 text-sm font-bold text-white"
+            title={names?.[player]}
             class:bg-blue-600={game.winner !== player}
             class:bg-yellow-500={game.winner === player}
           >
-            Player {player + 1}
+            {playerName(player, names)}
           </div>
           {#if game.winner === player}
             <div class="text-lg">🏆</div>

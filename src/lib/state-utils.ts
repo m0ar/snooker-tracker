@@ -1,7 +1,23 @@
-import { createInitialState, modLogCtx, type Store } from './snooker-store';
+import type { Store } from './snooker-store';
 import { colors } from './types';
 import type { Player, ColorName, Color, GameState, GameEvent } from './types';
 import { exhaustiveAssert } from './util';
+
+export const modLogCtx = {
+  module: 'snooker-store',
+};
+
+export const createInitialState = (): GameState => ({
+  currentPlayer: 0,
+  scores: [0, 0],
+  onRed: true,
+  redsRemaining: 15,
+  colorsRemaining: 6,
+  currentBreak: 0,
+  isFreeBall: false,
+  isRespot: false,
+  isOver: false,
+});
 
 export const getColors = (): [ColorName, Color][] =>
   Object.entries(colors).slice(1) as [ColorName, Color][];
@@ -149,25 +165,26 @@ export const addEndGameStatsToState = (store: {
   const highestBreaks = [0, 0];
   let currentBreakLength = 0;
   let currentBreakScore = 0;
+  // A break belongs to whoever potted it, not necessarily to whoever acts next
+  let breaker: Player = 0;
+
+  const endBreak = () => {
+    longestBreaks[breaker] = Math.max(longestBreaks[breaker], currentBreakLength);
+    highestBreaks[breaker] = Math.max(highestBreaks[breaker], currentBreakScore);
+    currentBreakLength = 0;
+    currentBreakScore = 0;
+  };
 
   for (const event of store.events) {
+    if (event.type !== 'POT' || event.player !== breaker) endBreak();
     if (event.type === 'POT') {
+      breaker = event.player;
       currentBreakLength += 1;
       currentBreakScore += event.points;
-    } else {
-      longestBreaks[event.player] = Math.max(longestBreaks[event.player], currentBreakLength);
-      highestBreaks[event.player] = Math.max(highestBreaks[event.player], currentBreakScore);
-      currentBreakLength = 0;
-      currentBreakScore = 0;
     }
   }
-
-  // Tally up the last break if we ended with a pot, as the loop only does so on non-pot events
-  const lastEvent = store.events.at(-1);
-  if (lastEvent?.type === 'POT') {
-    longestBreaks[lastEvent.player] = Math.max(longestBreaks[lastEvent.player], currentBreakLength);
-    highestBreaks[lastEvent.player] = Math.max(highestBreaks[lastEvent.player], currentBreakScore);
-  }
+  // The game may have ended on a pot
+  endBreak();
 
   newState.longestBreaks = [longestBreaks[0], longestBreaks[1]];
   newState.highestBreaks = [highestBreaks[0], highestBreaks[1]];
@@ -207,18 +224,21 @@ export const updateStateWithPot = (
   return newState;
 };
 
-export const formatEvent = (event: GameEvent): string => {
+export const playerName = (player: Player, names?: [string, string]): string =>
+  names?.[player] ?? `Player ${player + 1}`;
+
+export const formatEvent = (event: GameEvent, names?: [string, string]): string => {
   switch (event.type) {
     case 'POT':
-      return `Player ${event.player + 1} pots ${event.color}`;
+      return `${playerName(event.player, names)} pots ${event.color}`;
     case 'MISS':
-      return `Player ${event.player + 1} misses`;
+      return `${playerName(event.player, names)} misses`;
     case 'FOUL':
-      return `Player ${event.player + 1} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
+      return `${playerName(event.player, names)} fouls (${event.points} points)${event.retakeShot ? ' - retakes shot' : ''}`;
     case 'RESPOT_TOSS_WINNER':
-      return `Player ${event.player + 1} wins respot toss`;
+      return `${playerName(event.player, names)} wins respot toss`;
     case 'RESPOT_CHOICE':
-      return `Player ${event.player + 1} chooses to go ${event.goFirst ? 'first' : 'second'}`;
+      return `${playerName(event.player, names)} chooses to go ${event.goFirst ? 'first' : 'second'}`;
     default:
       return exhaustiveAssert(event);
   }

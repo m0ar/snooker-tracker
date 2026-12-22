@@ -40,6 +40,13 @@ export async function signUp(
   return { ok: true, user };
 }
 
+export async function findUserByUsername(db: D1Database, username: string) {
+  return db
+    .prepare('SELECT id, username FROM users WHERE username_key = ?')
+    .bind(username.toLowerCase())
+    .first<User>();
+}
+
 export async function logIn(
   db: D1Database,
   username: string,

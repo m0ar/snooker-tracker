@@ -20,6 +20,11 @@ export interface PersistedGame {
   // Could add metadata like startTime, players, etc
 }
 
+// A game as served by the API, games between known players come with their names
+export interface LoadedGame extends PersistedGame {
+  players?: [string, string];
+}
+
 export type GameEvent = {
   timestamp: number;
   sequenceNumber: number; // Prevent race conditions/ordering issues

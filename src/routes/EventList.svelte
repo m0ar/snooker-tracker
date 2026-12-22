@@ -3,8 +3,9 @@
   import type { GameEvent } from '$lib/types';
   import { formatEvent } from '$lib/state-utils';
 
-  const { events, onUndo } = $props<{
+  const { events, names, onUndo } = $props<{
     events: GameEvent[];
+    names?: [string, string];
     onUndo: () => void;
   }>();
 </script>
@@ -24,8 +25,8 @@
   <div class="scrollbar-hide h-32 overflow-y-auto">
     <div class="flex flex-col-reverse divide-y">
       {#each events as event}
-        <div class="p-2 text-sm">
-          {formatEvent(event)}
+        <div class="break-words p-2 text-sm">
+          {formatEvent(event, names)}
         </div>
       {/each}
     </div>

@@ -1,5 +1,6 @@
 import type { Handle } from '@sveltejs/kit';
 import { dev } from '$app/environment';
+import { isPlayerGameId } from '$lib/game-id';
 import { getSessionUser, SESSION_COOKIE } from '$lib/server/session';
 
 let devDatabase: Promise<D1Database | undefined> | undefined;
@@ -23,7 +24,10 @@ export const handle: Handle = async ({ event, resolve }) => {
   event.locals.user = null;
 
   const token = event.cookies.get(SESSION_COOKIE);
-  if (token && event.locals.db) {
+  // Anonymous games never touch the database
+  const anonymousGame =
+    event.route.id === '/api/game/[id]' && !isPlayerGameId(event.params.id ?? '');
+  if (token && event.locals.db && !anonymousGame) {
     try {
       event.locals.user = await getSessionUser(event.locals.db, token);
     } catch (err) {
