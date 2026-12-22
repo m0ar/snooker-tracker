@@ -31,22 +31,6 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
     return json({ error: 'Sign in to create a tracked game' }, { status: 401, headers });
   }
 
-  const body = await readJsonObject(request);
-  if (!body.ok) return json({ error: body.message }, { status: body.status, headers });
-  if (
-    !hasExactKeys(body.value, ['opponentId', 'idempotencyKey']) ||
-    typeof body.value.opponentId !== 'string' ||
-    typeof body.value.idempotencyKey !== 'string' ||
-    !UUID_V4_PATTERN.test(body.value.idempotencyKey)
-  ) {
-    return json({ error: 'Select a valid opponent and creation key' }, { status: 400, headers });
-  }
-  const opponentId = body.value.opponentId;
-  const creationKey = body.value.idempotencyKey;
-  if (opponentId.length < 1 || opponentId.length > 128) {
-    return json({ error: 'Select a valid registered opponent' }, { status: 400, headers });
-  }
-
   const trustedAddress = getTrustedClientAddress(getClientAddress);
   if (!trustedAddress) {
     return json({ error: 'Trusted client address is unavailable' }, { status: 503, headers });
@@ -57,8 +41,8 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
   }
 
   try {
-    // This higher practical gate charges every syntactically bounded authenticated attempt before
-    // idempotency, opponent, ID/KV, active-cap, or successful-creation quota work.
+    // Charge every authenticated, same-origin request with required platform state before touching
+    // its body or doing any creation-dependent validation, lookup, allocation, or quota work.
     const requestLimit = await consumeCreationRequestLimit(
       database,
       locals.user.id,
@@ -72,6 +56,22 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
           headers: { ...headers, 'retry-after': String(requestLimit.retryAfterSeconds) },
         },
       );
+    }
+
+    const body = await readJsonObject(request);
+    if (!body.ok) return json({ error: body.message }, { status: body.status, headers });
+    if (
+      !hasExactKeys(body.value, ['opponentId', 'idempotencyKey']) ||
+      typeof body.value.opponentId !== 'string' ||
+      typeof body.value.idempotencyKey !== 'string' ||
+      !UUID_V4_PATTERN.test(body.value.idempotencyKey)
+    ) {
+      return json({ error: 'Select a valid opponent and creation key' }, { status: 400, headers });
+    }
+    const opponentId = body.value.opponentId;
+    const creationKey = body.value.idempotencyKey;
+    if (opponentId.length < 1 || opponentId.length > 128) {
+      return json({ error: 'Select a valid registered opponent' }, { status: 400, headers });
     }
     if (opponentId === locals.user.id) {
       return json({ error: 'Select a different registered opponent' }, { status: 400, headers });
@@ -132,7 +132,8 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
       return json({ gameId, status: 'active' }, { status: 201, headers });
     } catch (error) {
       // A concurrent request can win the unique creator/key insert. Always fetch the authoritative
-      // winner before classifying an error; the losing retry is neither duplicated nor charged.
+      // winner before classifying an error; the losing retry is not duplicated or charged to the
+      // successful-creation quota (its creation-request gate charge was already consumed above).
       const winner = await getTrackedGameByCreationKey(database, locals.user.id, creationKey);
       if (winner) {
         if (winner.opponentId !== opponentId) {

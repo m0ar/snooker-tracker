@@ -118,14 +118,17 @@ Migration `0005_creation_security.sql` adds nullable creation metadata, a partia
 guards. New creation keys are UUID v4 values generated once per UI attempt and reused after network
 failure. The same creator/key/opponent returns the original game ID and status; changing the
 opponent conflicts. Concurrent duplicates converge through the unique index and do not add a row or
-counter charge. Keys are never returned in game DTOs. Tracked IDs remain server-generated UUIDs and
+successful-creation counter charge. Keys are never returned in game DTOs. Tracked IDs remain server-generated UUIDs and
 are checked against D1 and KV before insertion.
 
 Migration `0008_opponent_consent_and_hygiene.sql` adds consent, session hygiene, and a pre-work
-creation-attempt gate. Every syntactically valid authenticated creation request is atomically charged
-before opponent lookup, ID allocation, active-cap handling, or idempotency resolution: 60 attempts
-per account and trusted address in a 15-minute fixed window. Duplicate and capped requests still
-consume attempts. New allocations remain separately limited to 10 per creator account and 30 per
+creation-attempt gate. Every same-origin authenticated creation request is atomically charged after
+`HISTORY_DB` and a trusted client address are available but before its body is read or parsed and
+before semantic validation, opponent lookup, ID allocation, active-cap handling, or idempotency
+resolution: 60 attempts per account and trusted address in a 15-minute fixed window. Malformed,
+wrong-content-type, oversized, invalid, duplicate, missing-opponent, and capped requests therefore
+consume attempts. Unauthenticated, cross-origin, missing-binding, and missing-trusted-address
+requests fail before the gate by design. New allocations remain separately limited to 10 per creator account and 30 per
 trusted client address per 15-minute fixed window; identifiers are SHA-256 hashes and raw addresses
 are never stored. Both paired gates check exhausted dimensions before inserting rotating counterpart
 rows, leave no temporary attempt residue, and return the maximum applicable `Retry-After` with

@@ -560,6 +560,28 @@ function saveEventFor(gameId: string, body: unknown): RequestEvent {
   } as unknown as RequestEvent;
 }
 
+async function creationRequestAttempts(
+  accountId: string,
+  address: string,
+): Promise<{ account: number | null; ip: number | null }> {
+  const [accountHash, ipHash] = await Promise.all([
+    hashIdentifier(`tracked-game-request:account:${accountId}`),
+    hashIdentifier(`tracked-game-request:ip:${address}`),
+  ]);
+  const rows = await database
+    .prepare(
+      `SELECT scope, attempts FROM tracked_game_request_limits
+       WHERE (scope = 'account' AND key_hash = ?)
+          OR (scope = 'ip' AND key_hash = ?)`,
+    )
+    .bind(accountHash, ipHash)
+    .all<{ scope: 'account' | 'ip'; attempts: number }>();
+  return {
+    account: rows.results.find(({ scope }) => scope === 'account')?.attempts ?? null,
+    ip: rows.results.find(({ scope }) => scope === 'ip')?.attempts ?? null,
+  };
+}
+
 async function rateRow(
   scope: string,
   identifier: string,
@@ -1778,6 +1800,170 @@ describe('safe user discovery and tracked games', () => {
 
     expect(response.status).toBe(401);
     expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('charges every body and semantic creation failure before validation or lookup', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const address = '203.0.113.182';
+    let expectedAttempts = 0;
+    const event = (body: string, headers: Record<string, string> = {}) =>
+      ({
+        request: authRequest('/api/game', body, headers),
+        locals: { user: { id: 'creator-id', username: 'Creator' } },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => address,
+      }) as unknown as RequestEvent;
+    const charged = async (body: string, status: number, headers?: Record<string, string>) => {
+      const response = (await createTrackedGame(event(body, headers))) as Response;
+      expectedAttempts += 1;
+      expect(response.status).toBe(status);
+      expect(await creationRequestAttempts('creator-id', address)).toEqual({
+        account: expectedAttempts,
+        ip: expectedAttempts,
+      });
+      return response;
+    };
+
+    await charged('{not-json', 400);
+    await charged('{}', 415, { 'content-type': 'text/plain' });
+    await charged(`{"padding":"${'x'.repeat(5000)}"}`, 413);
+    await charged(
+      JSON.stringify({
+        opponentId: 'opponent-id',
+        idempotencyKey: crypto.randomUUID(),
+        unexpected: true,
+      }),
+      400,
+    );
+    await charged(JSON.stringify({ opponentId: 'opponent-id' }), 400);
+    await charged(JSON.stringify({ opponentId: 'opponent-id', idempotencyKey: 'not-a-uuid' }), 400);
+    await charged(
+      trackedCreationBody('x'.repeat(129), '00000000-0000-4000-8000-000000000006'),
+      400,
+    );
+    await charged(trackedCreationBody('creator-id', '00000000-0000-4000-8000-000000000007'), 400);
+    await charged(trackedCreationBody('missing-id', '00000000-0000-4000-8000-000000000008'), 404);
+
+    const retryKey = '00000000-0000-4000-8000-000000000009';
+    await charged(trackedCreationBody('opponent-id', retryKey), 201);
+    await charged(trackedCreationBody('opponent-id', retryKey), 200);
+    for (let index = 10; index <= 13; index += 1) {
+      await charged(
+        trackedCreationBody(
+          'opponent-id',
+          `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+        ),
+        201,
+      );
+    }
+    const capped = await charged(
+      trackedCreationBody('opponent-id', '00000000-0000-4000-8000-000000000014'),
+      409,
+    );
+    expect(await capped.json()).toEqual({
+      error: 'Complete an active tracked game before creating another',
+    });
+  });
+
+  it('rejects an exhausted creation request before body access or creation lookups', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const now = 4_000_000;
+    const address = '203.0.113.183';
+    vi.spyOn(Date, 'now').mockReturnValue(now * 1000);
+    const [accountHash, ipHash] = await Promise.all([
+      hashIdentifier('tracked-game-request:account:creator-id'),
+      hashIdentifier(`tracked-game-request:ip:${address}`),
+    ]);
+    for (const [scope, keyHash, expiry] of [
+      ['account', accountHash, now + 300],
+      ['ip', ipHash, now + 500],
+    ] as const) {
+      await database
+        .prepare(
+          `INSERT INTO tracked_game_request_limits
+             (scope, key_hash, attempts, window_started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .bind(scope, keyHash, CREATION_REQUEST_LIMIT, now - 400, expiry)
+        .run();
+    }
+
+    const request = authRequest('/api/game', trackedCreationBody('opponent-id'));
+    const bodyAccess = vi.fn(() => {
+      throw new Error('request body must not be accessed');
+    });
+    Object.defineProperty(request, 'body', { get: bodyAccess });
+    const preparedSql: string[] = [];
+    const trackedDatabase = {
+      prepare(sql: string) {
+        preparedSql.push(sql);
+        return database.prepare(sql);
+      },
+    } as unknown as D1Database;
+    const response = (await createTrackedGame({
+      request,
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: trackedDatabase } },
+      getClientAddress: () => address,
+    } as unknown as RequestEvent)) as Response;
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get('retry-after')).toBe('500');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(bodyAccess).not.toHaveBeenCalled();
+    expect(preparedSql).toHaveLength(2);
+    expect(preparedSql.every((sql) => sql.includes('tracked_game_request_'))).toBe(true);
+    expect(await creationRequestAttempts('creator-id', address)).toEqual({
+      account: CREATION_REQUEST_LIMIT,
+      ip: CREATION_REQUEST_LIMIT,
+    });
+  });
+
+  it('does not charge unauthenticated, cross-origin, or platform-incomplete creation requests', async () => {
+    await addUser('Creator', 'creator-id');
+    const address = '203.0.113.184';
+    const body = trackedCreationBody('missing-id');
+    const common = {
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => address,
+    };
+
+    const unauthenticated = (await createTrackedGame({
+      ...common,
+      request: authRequest('/api/game', body),
+      locals: { user: null },
+    } as unknown as RequestEvent)) as Response;
+    expect(unauthenticated.status).toBe(401);
+
+    const crossOrigin = (await createTrackedGame({
+      ...common,
+      request: authRequest('/api/game', body, { origin: 'https://attacker.example' }),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+    } as unknown as RequestEvent)) as Response;
+    expect(crossOrigin.status).toBe(403);
+
+    const missingDatabase = (await createTrackedGame({
+      request: authRequest('/api/game', body),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      getClientAddress: () => address,
+    } as unknown as RequestEvent)) as Response;
+    expect(missingDatabase.status).toBe(503);
+
+    const missingAddress = (await createTrackedGame({
+      request: authRequest('/api/game', body),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => {
+        throw new Error('address unavailable');
+      },
+    } as unknown as RequestEvent)) as Response;
+    expect(missingAddress.status).toBe(503);
+    expect(await creationRequestAttempts('creator-id', address)).toEqual({
+      account: null,
+      ip: null,
+    });
   });
 
   it('creates a server-identified game and shares development storage across endpoints', async () => {
