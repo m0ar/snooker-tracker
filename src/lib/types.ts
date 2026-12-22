@@ -20,7 +20,7 @@ export interface PersistedGame {
   // Could add metadata like startTime, players, etc
 }
 
-// A game as served by the API, games between known players come with their names
+// A game as served by the API, the players of a match also get their names
 export interface LoadedGame extends PersistedGame {
   players?: [string, string];
 }

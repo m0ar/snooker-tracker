@@ -1,7 +1,9 @@
 import type { User } from '$lib/types';
-import { toBase64, toHex } from './encoding';
+import { dev } from '$app/environment';
+import { toBase64Url, toHex } from './encoding';
 
-export const SESSION_COOKIE = 'session';
+// The prefix makes browsers refuse the cookie from subdomains and over http, which dev uses
+export const SESSION_COOKIE = dev ? 'session' : '__Host-session';
 export const SESSION_LIFETIME_SECONDS = 60 * 60 * 24 * 30;
 
 // Only the hash is stored, so a leaked database does not contain usable tokens
@@ -12,10 +14,7 @@ async function hashToken(token: string) {
 
 /** Returns the token to hand to the client */
 export async function createSession(db: D1Database, userId: string, now = Date.now()) {
-  const token = toBase64(crypto.getRandomValues(new Uint8Array(32)))
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replaceAll('=', '');
+  const token = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 
   await db.batch([
     db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').bind(userId, now),

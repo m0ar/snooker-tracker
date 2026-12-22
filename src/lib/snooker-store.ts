@@ -1,6 +1,14 @@
 import { createLongNameId } from 'mnemonic-id';
 import { writable, type Writable } from 'svelte/store';
-import type { ColorName, GameState, FoulPoints, GameEvent, PersistedGame, Player } from './types';
+import type {
+  ColorName,
+  GameState,
+  FoulPoints,
+  GameEvent,
+  LoadedGame,
+  PersistedGame,
+  Player,
+} from './types';
 import {
   updateStateWithEvent,
   updateStoreWithEvent,
@@ -32,10 +40,12 @@ export interface SnookerStore extends Writable<Store> {
 }
 
 export const createSnookerStore = (
-  persistedGame?: PersistedGame,
+  persistedGame?: LoadedGame,
   stateOverride?: GameState,
 ): SnookerStore => {
-  const initial = persistedGame || {
+  // The names of the players stay out of the store, and so out of what it logs
+  const { players: _, ...persisted } = persistedGame ?? {};
+  const initial: PersistedGame = (persistedGame && (persisted as PersistedGame)) || {
     gameId: createLongNameId(),
     events: [],
   };

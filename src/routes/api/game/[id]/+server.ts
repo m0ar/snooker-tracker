@@ -18,10 +18,16 @@ export const GET: RequestHandler = async ({ params, platform, locals }) => {
   }
   const game: LoadedGame = JSON.parse(stored);
 
-  if (isPlayerGameId(gameId) && locals.db) {
+  // Never pass on names which happen to be stored, they are added below for those allowed
+  delete game.players;
+
+  const { db, user } = locals;
+  if (isPlayerGameId(gameId) && db && user) {
     try {
-      const match = await getMatch(locals.db, gameId);
-      if (match) game.players = [match.players[0].name, match.players[1].name];
+      const match = await getMatch(db, gameId);
+      if (match?.players.some((player) => player.userId === user.id)) {
+        game.players = [match.players[0].name, match.players[1].name];
+      }
     } catch (err) {
       // The game can still be shown, just without the names
       console.error('Failed to read players:', err);

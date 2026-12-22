@@ -5,6 +5,9 @@ import { createTestDatabase } from '$lib/server/test-db';
 import { signUp } from '$lib/server/users';
 import { actions } from './+page.server';
 
+// As in production, where the cookie has the __Host- prefix
+vi.mock('$app/environment', () => ({ dev: false }));
+
 let db: D1Database;
 let dispose: () => Promise<void>;
 beforeAll(async () => {
@@ -26,6 +29,10 @@ describe('logout action', () => {
 
     expect(await getSessionUser(db, token)).toBeNull();
     expect(await db.prepare('SELECT count(*) AS n FROM sessions').first('n')).toBe(0);
-    expect(cookies.delete).toHaveBeenCalledWith('session', expect.objectContaining({ path: '/' }));
+    // Browsers ignore a __Host- cookie, also its removal, without both of these
+    expect(cookies.delete).toHaveBeenCalledWith(
+      '__Host-session',
+      expect.objectContaining({ path: '/', secure: true }),
+    );
   });
 });

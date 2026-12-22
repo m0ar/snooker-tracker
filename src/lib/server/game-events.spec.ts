@@ -44,6 +44,13 @@ describe('replayEvents', () => {
     ['an unknown player', [{ ...miss, player: 2 }]],
     ['a missing timestamp', [{ ...miss, timestamp: undefined }]],
     ['wrong pot points', [{ ...red, points: 7 }]],
+    // With a colour on, where the list would otherwise get past the other checks
+    ['a colour in a list', [red, { ...red, color: ['black'], points: 7 }]],
+    ['points as text', [{ ...red, points: '1' }]],
+    ['a player as text', [{ ...miss, player: '0' }]],
+    ['a type in a list', [{ ...miss, type: ['MISS'] }]],
+    ['foul points in a list', [{ ...foul, points: [4] }]],
+    ['a timestamp as text', [{ ...miss, timestamp: '1' }]],
     ['an unknown colour', [{ ...red, color: 'toString' }]],
     ['a ball that is not on', [{ ...red, color: 'black', points: 7 }]],
     ['wrong foul points', [{ ...foul, points: 8 }]],

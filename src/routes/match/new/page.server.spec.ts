@@ -68,6 +68,16 @@ describe('new match', () => {
     expect(JSON.parse((await store.get(gameId))!)).toEqual({ gameId, events: [] });
   });
 
+  it('gets an id which cannot be guessed', async () => {
+    const ids = [await create(againstJudd), await create(againstJudd)];
+
+    // At least 64 bits, safe in a URL, after the readable part
+    const suffixes = ids.map((id) => id.match(/^vs-[a-z]+-[a-z]+-[a-z]+-([\w-]{11})$/)?.[1]);
+    expect(suffixes[0]).toBeDefined();
+    expect(suffixes[1]).toBeDefined();
+    expect(suffixes[0]).not.toBe(suffixes[1]);
+  });
+
   it('stores a guest who breaks off as player 0', async () => {
     await create(againstGuest);
 

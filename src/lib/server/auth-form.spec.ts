@@ -41,7 +41,7 @@ describe('submitAuthForm', () => {
     await expect(result).rejects.toSatisfy(isRedirect);
     expect(cookies.set).toHaveBeenCalledOnce();
     const [name, token, options] = cookies.set.mock.calls[0];
-    expect(name).toBe('session');
+    expect(name).toBe('__Host-session');
     expect(await getSessionUser(db, token)).toMatchObject({ username: 'Ronnie' });
     expect(options).toEqual({
       httpOnly: true,

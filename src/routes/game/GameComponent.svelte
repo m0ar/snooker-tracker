@@ -2,7 +2,7 @@
   import { createSnookerStore } from '$lib/snooker-store';
   import { colors } from '$lib/types';
   import { getColors, playerName } from '$lib/state-utils';
-  import { isPlayerGameId } from '$lib/game-id';
+  import { isPlayerGameId, playerNames } from '$lib/game-id';
   import FoulDialogue from '../FoulDialogue.svelte';
   import { onMount } from 'svelte';
   import { beforeNavigate, goto, replaceState } from '$app/navigation';
@@ -13,8 +13,7 @@
   import EndgameScreen from '../EndgameScreen.svelte';
 
   const { data } = $props();
-  // Only set for games between known players
-  const names: [string, string] | undefined = data.initialState?.players;
+  const names = playerNames(data.initialState);
   const store = createSnookerStore(data.initialState);
   // Before the next page loads, which may be this game again
   beforeNavigate(() => store.flush());

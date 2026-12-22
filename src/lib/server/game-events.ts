@@ -33,8 +33,11 @@ function checkEvent(input: unknown, state: GameState): GameEvent | string {
 
   switch (type) {
     case 'POT': {
+      // Anything but a string would be turned into one when used as a key
+      if (typeof event.color !== 'string' || !Object.hasOwn(colors, event.color)) {
+        return 'unknown colour';
+      }
       const color = event.color as keyof typeof colors;
-      if (!Object.hasOwn(colors, color)) return 'unknown colour';
       if (event.points !== colors[color].points) return 'wrong points for the colour';
       if (!isCurrentPlayer) return 'not the current player';
       if (!validatePot(state, color)) return 'that ball is not on';

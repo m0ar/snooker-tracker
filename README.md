@@ -6,7 +6,7 @@ Built as a progressive web app using Svelte/SvelteKit, running on Cloudflare Pag
 
 ## Accounts and statistics 📊
 
-Playing needs no account. Signed in users can also start a game against another user, or against a named guest. Only the players of such a game can change it, and once it is over the result is recorded. The statistics pages show the record against each opponent, from finished games only. Guests are private to the user who played them, and are told apart by name, regardless of case.
+Playing needs no account. Signed in users can also start a game against another user, or against a named guest. Only the players of such a game can change it, and once it is over the result is recorded. Anyone with a game's id can watch it, but only its players see the names. The statistics pages show the record against each opponent, from finished games only. Guests are private to the user who played them, and are told apart by name, regardless of case.
 
 ## Developing 🧑‍💻
 

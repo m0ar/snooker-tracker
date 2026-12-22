@@ -37,5 +37,19 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   }
 
-  return resolve(event);
+  const response = await resolve(event);
+
+  // Keep what depends on who is asking out of shared caches and the browser's history
+  const playerGameApi =
+    event.route.id === '/api/game/[id]' && isPlayerGameId(event.params.id ?? '');
+  if (!event.locals.user && !playerGameApi) return response;
+
+  // A copy, as the headers of some responses can't be changed
+  const headers = new Headers(response.headers);
+  headers.set('cache-control', 'private, no-store');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 };

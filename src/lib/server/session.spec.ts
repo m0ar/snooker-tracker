@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createSession, deleteSession, getSessionUser, SESSION_LIFETIME_SECONDS } from './session';
+import {
+  createSession,
+  deleteSession,
+  getSessionUser,
+  SESSION_COOKIE,
+  SESSION_LIFETIME_SECONDS,
+} from './session';
 import { createTestDatabase } from './test-db';
 import { signUp } from './users';
 import type { User } from '$lib/types';
@@ -24,6 +30,10 @@ describe('sessions', () => {
     expect(await getSessionUser(db, 'made-up-token')).toBeNull();
     const rows = await db.prepare('SELECT * FROM sessions').all();
     expect(JSON.stringify(rows.results)).not.toContain(token);
+  });
+
+  it('uses an unprefixed cookie in dev, which runs on http', () => {
+    expect(SESSION_COOKIE).toBe('session');
   });
 
   it('expires after 30 days', async () => {

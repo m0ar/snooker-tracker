@@ -55,8 +55,12 @@ const post = (gameId: string, events: unknown, options: Options = {}) => {
   return POST(event as unknown as Parameters<typeof POST>[0]) as Promise<Response>;
 };
 
-const read = async (gameId: string, database: D1Database | undefined = db) => {
-  const event = { params: { id: gameId }, locals: { db: database, user: null } };
+const read = async (
+  gameId: string,
+  database: D1Database | undefined = db,
+  user: User | null = null,
+) => {
+  const event = { params: { id: gameId }, locals: { db: database, user } };
   const response = (await GET(event as unknown as Parameters<typeof GET>[0])) as Response;
   return response.json();
 };
@@ -186,10 +190,35 @@ describe('saving a game between players', () => {
 });
 
 describe('reading a game between players', () => {
-  it('adds the names of the players, and nothing else, for anyone', async () => {
+  it('adds the names, and nothing else, for its players', async () => {
     const gameId = await newMatch();
 
-    expect(await read(gameId)).toEqual({ gameId, events: [], players: ['Ronnie', 'Judd'] });
+    for (const user of [ronnie, judd]) {
+      expect(await read(gameId, db, user)).toEqual({
+        gameId,
+        events: [],
+        players: ['Ronnie', 'Judd'],
+      });
+    }
+  });
+
+  it('gives others the game without names', async () => {
+    const gameId = await newMatch();
+    // Not even names which have ended up in the stored game
+    await store.put(gameId, JSON.stringify({ gameId, events: [], players: ['a', 'b'] }));
+
+    for (const user of [null, outsider]) {
+      expect(await read(gameId, db, user)).toEqual({ gameId, events: [] });
+    }
+  });
+
+  it('stores only the known fields of each event', async () => {
+    const gameId = await newMatch();
+    const miss = { type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 };
+
+    await post(gameId, [{ ...miss, note: 'extra', players: ['a', 'b'] }]);
+
+    expect(JSON.parse((await store.get(gameId))!)).toEqual({ gameId, events: [miss] });
   });
 });
 
@@ -221,5 +250,12 @@ describe('anonymous games', () => {
     await post('another-anonymous-game', [], { database: undefined, user: null });
 
     expect((await read('another-anonymous-game', undefined)).events).toEqual([]);
+  });
+
+  it('come without names, even ones stored with them', async () => {
+    const gameId = 'named-anonymous-game';
+    await store.put(gameId, JSON.stringify({ gameId, events: [], players: ['a', 'b'] }));
+
+    expect(await read(gameId, db, ronnie)).toEqual({ gameId, events: [] });
   });
 });

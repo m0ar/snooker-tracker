@@ -1,6 +1,7 @@
 import { createLongNameId } from 'mnemonic-id';
 import { PLAYER_GAME_PREFIX } from '$lib/game-id';
 import type { GameState, PersistedGame, User } from '$lib/types';
+import { toBase64Url } from './encoding';
 import type { GameStore } from './game-store';
 import { findUserByUsername } from './users';
 
@@ -62,25 +63,19 @@ export async function createMatch(
   const self = { userId: me.id, name: me.username };
   const [first, second] = iBreak ? [self, other] : [other, self];
 
-  const insert = (gameId: string) =>
-    db
-      .prepare(
-        `INSERT INTO matches (game_id, created_by,
-           player0_user_id, player0_guest_name, player0_guest_key,
-           player1_user_id, player1_guest_name, player1_guest_key, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (game_id) DO NOTHING`,
-      )
-      .bind(gameId, me.id, ...playerColumns(first), ...playerColumns(second), Date.now())
-      .run();
+  // Readable, with enough randomness that the id can't be guessed
+  const suffix = toBase64Url(crypto.getRandomValues(new Uint8Array(8)));
+  const gameId = `${PLAYER_GAME_PREFIX}${createLongNameId()}-${suffix}`;
 
-  // The readable ids can collide, so try again with another one if so
-  let gameId: string | undefined;
-  for (let attempt = 0; attempt < 5 && !gameId; attempt++) {
-    const candidate = `${PLAYER_GAME_PREFIX}${createLongNameId()}`;
-    if ((await insert(candidate)).meta.changes > 0) gameId = candidate;
-  }
-  if (!gameId) throw new Error('Failed to find a free game id');
+  await db
+    .prepare(
+      `INSERT INTO matches (game_id, created_by,
+         player0_user_id, player0_guest_name, player0_guest_key,
+         player1_user_id, player1_guest_name, player1_guest_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(gameId, me.id, ...playerColumns(first), ...playerColumns(second), Date.now())
+    .run();
 
   const game: PersistedGame = { gameId, events: [] };
   try {
