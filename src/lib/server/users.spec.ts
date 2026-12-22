@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase } from './test-db';
 import { logIn, signUp } from './users';
 
@@ -80,5 +80,15 @@ describe('logIn', () => {
   it('gives the same error for a wrong password and an unknown user', async () => {
     expect(await logIn(db, 'Ronnie', 'minimum-break')).toEqual(wrong);
     expect(await logIn(db, 'nobody', 'maximum-break')).toEqual(wrong);
+  });
+
+  it('does the full hashing work for an unknown user', async () => {
+    const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits');
+
+    await logIn(db, 'nobody', 'maximum-break');
+
+    expect(deriveBits).toHaveBeenCalledOnce();
+    expect(deriveBits.mock.calls[0][0]).toMatchObject({ name: 'PBKDF2', iterations: 100_000 });
+    deriveBits.mockRestore();
   });
 });
