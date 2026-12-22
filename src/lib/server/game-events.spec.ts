@@ -22,14 +22,35 @@ describe('replayEvents', () => {
     expect(replayEvents(events)).toEqual({ ok: true, events, state: currentState });
   });
 
-  it('accepts what can happen after a toss without a choice', () => {
-    const store = playTie('test');
-    store.tossForRespot();
-    store.handleFoul(7, false, true);
-    store.handleMiss();
-    store.handlePot('black', 7);
+  const tied = () => playTie('test').getState().events;
+  const toss = { ...at, type: 'RESPOT_TOSS_WINNER', player: 0 };
+  const choice = { ...at, type: 'RESPOT_CHOICE', player: 0, goFirst: true };
+  // Player 1 potted the tying black, so is at the table until the choice
+  const shots = [
+    { ...at, type: 'POT', player: 1, color: 'black', points: 7 },
+    { ...at, type: 'MISS', player: 1 },
+    { ...at, type: 'FOUL', player: 1, points: 7, lostBall: false, retakeShot: false },
+  ];
 
-    expect(replayEvents(store.getState().events).ok).toBe(true);
+  it('accepts a toss, then a choice, then a shot', () => {
+    expect(replayEvents([...tied(), toss]).ok).toBe(true);
+    expect(replayEvents([...tied(), toss, choice]).ok).toBe(true);
+    expect(replayEvents([...tied(), toss, choice, { ...miss, player: 0 }]).ok).toBe(true);
+  });
+
+  it.each(shots)('refuses a $type before the toss and before the choice', (shot) => {
+    expect(replayEvents([...tied(), shot]).ok).toBe(false);
+    expect(replayEvents([...tied(), toss, shot]).ok).toBe(false);
+  });
+
+  it.each([
+    ['a choice before the toss', [choice]],
+    ['a second toss', [toss, toss]],
+    ['a second choice', [toss, choice, choice]],
+    ['a toss after the choice', [toss, choice, toss]],
+    ['a choice by the loser of the toss', [toss, { ...choice, player: 1 }]],
+  ])('refuses %s', (_, events) => {
+    expect(replayEvents([...tied(), ...events]).ok).toBe(false);
   });
 
   it('drops fields it does not know', () => {

@@ -22,6 +22,9 @@ export const createInitialState = (): GameState => ({
 export const getColors = (): [ColorName, Color][] =>
   Object.entries(colors).slice(1) as [ColorName, Color][];
 
+// Once a shot is played, or the choice is made
+const noRespotStage = { respotStage: undefined, respotChoice: undefined };
+
 export const updateStateWithEvent = (
   event: GameEvent,
   state: GameState = createInitialState(),
@@ -34,9 +37,11 @@ export const updateStateWithEvent = (
       return updateStateWithPot(state, event.color, event.points, event.player);
     }
 
+    // Shots are applied also before the toss and choice, as old games have them without either
     case 'MISS':
       return {
         ...state,
+        ...noRespotStage,
         currentPlayer: togglePlayer(state.currentPlayer),
         currentBreak: 0,
         onRed: state.redsRemaining > 0,
@@ -44,7 +49,7 @@ export const updateStateWithEvent = (
       } satisfies GameState;
 
     case 'FOUL': {
-      const newState = { ...state };
+      const newState = { ...state, ...noRespotStage };
       newState.scores[togglePlayer(state.currentPlayer)] += event.points;
 
       if (event.lostBall) {
@@ -71,15 +76,17 @@ export const updateStateWithEvent = (
       return {
         ...state,
         isRespot: true,
+        respotStage: 'choice',
         respotChoice: event.player,
       } satisfies GameState;
 
     case 'RESPOT_CHOICE':
       return {
         ...state,
+        ...noRespotStage,
         isRespot: true,
         currentPlayer: event.goFirst ? event.player : togglePlayer(event.player),
-        respotChoice: undefined,
+        currentBreak: 0,
       } satisfies GameState;
   }
 };
@@ -115,6 +122,7 @@ const maybeHandleGameEnd = (state: GameState): Partial<GameState> => {
     return {
       colorsRemaining: 1,
       isRespot: true,
+      respotStage: 'toss',
     };
   }
 
@@ -197,7 +205,7 @@ export const updateStateWithPot = (
   points: number,
   player: Player,
 ): GameState => {
-  const newState = { ...state, isFreeBall: false };
+  const newState = { ...state, ...noRespotStage, isFreeBall: false };
   const isEndPhase = state.redsRemaining === 0;
 
   newState.scores[player] += points;

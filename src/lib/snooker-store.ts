@@ -111,12 +111,16 @@ export const createSnookerStore = (
     return updateStoreWithEvent(store, newEvent);
   };
 
+  // A shot needs the game to be on, and the toss and choice of a re-spot to be done
+  const canShoot = ({ currentState }: Store) =>
+    !currentState.isOver && currentState.respotStage === undefined;
+
   const actions = {
     handlePot: (color: ColorName, points: number) => {
       const logCtx = { ...modLogCtx, fn: 'handlePot', params: { color, points } };
 
       update((store: Store) => {
-        if (!validatePot(store.currentState, color)) {
+        if (!canShoot(store) || !validatePot(store.currentState, color)) {
           console.debug({ ...logCtx, state: store }, 'invalid pot, state unchanged');
           return store;
         }
@@ -136,6 +140,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'handleMiss', params: {} };
 
       update((store: Store): Store => {
+        if (!canShoot(store)) return store;
+
         const newEvent = {
           type: 'MISS' as const,
           player: store.currentState.currentPlayer,
@@ -149,6 +155,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'handleFoul', params: { points, lostBall, retakeShot } };
 
       update((store: Store): Store => {
+        if (!canShoot(store)) return store;
+
         const newEvent = {
           type: 'FOUL' as const,
           player: store.currentState.currentPlayer,
@@ -165,6 +173,8 @@ export const createSnookerStore = (
       // const logCtx = { ...modLogCtx, fn: 'tossForRespot', params: {} };
 
       update((store: Store): Store => {
+        if (store.currentState.respotStage !== 'toss') return store;
+
         const newEvent = {
           type: 'RESPOT_TOSS_WINNER' as const,
           player: (Math.random() < 0.5 ? 0 : 1) as Player,

@@ -30,6 +30,8 @@ function checkEvent(input: unknown, state: GameState): GameEvent | string {
     sequenceNumber: sequenceNumber as number,
   };
   const isCurrentPlayer = player === state.currentPlayer;
+  const isShot = type === 'POT' || type === 'MISS' || type === 'FOUL';
+  if (isShot && state.respotStage) return 'the re-spot needs a toss and a choice first';
 
   switch (type) {
     case 'POT': {
@@ -57,10 +59,12 @@ function checkEvent(input: unknown, state: GameState): GameEvent | string {
       return { ...base, type, points, lostBall, retakeShot };
     }
     case 'RESPOT_TOSS_WINNER':
-      if (!state.isRespot) return 'no re-spot to toss for';
+      if (state.respotStage !== 'toss') return 'no re-spot to toss for';
       return { ...base, type };
     case 'RESPOT_CHOICE':
-      if (!state.isRespot || state.respotChoice !== player) return 'no choice to make';
+      if (state.respotStage !== 'choice' || state.respotChoice !== player) {
+        return 'no choice to make';
+      }
       if (typeof event.goFirst !== 'boolean') return 'invalid choice';
       return { ...base, type, goFirst: event.goFirst };
     default:

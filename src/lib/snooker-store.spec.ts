@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createInitialState, createSnookerStore } from './snooker-store';
-import type { GameEvent } from './types';
+import { playTie } from './test-frames';
 
 describe('snooker store', () => {
   describe('handlePot', () => {
@@ -563,7 +563,7 @@ describe('snooker store', () => {
       const store = createSnookerStore({
         gameId: 'test',
         events: [
-          ...makeTie(),
+          ...playTie('tie').getState().events,
           {
             type: 'RESPOT_TOSS_WINNER',
             player: 0,
@@ -577,9 +577,6 @@ describe('snooker store', () => {
       store.undoLastEvent();
 
       const state = store.getState();
-      console.log('state:', JSON.stringify(state, undefined, 2));
-
-      // This should probably be undefined, but it'll be re-set
       expect(state.currentState.respotChoice).toBe(0);
       expect(state.currentState.isRespot).toBe(true);
     });
@@ -601,55 +598,3 @@ describe('snooker store', () => {
     });
   });
 });
-
-// this is.. dumb
-const makeTie = () =>
-  [
-    // Player 0: red + black (8 points) x 5 = 40 points
-    ...[...Array(5)].flatMap((_, i) => [
-      {
-        type: 'POT',
-        player: 0,
-        color: 'red',
-        points: 1,
-        timestamp: i * 2,
-        sequenceNumber: i * 2,
-      },
-      {
-        type: 'POT',
-        player: 0,
-        color: 'black',
-        points: 7,
-        timestamp: i * 2 + 1,
-        sequenceNumber: i * 2 + 1,
-      },
-    ]),
-    // Player 1: remaining reds + green to tie at 40
-    ...[...Array(10)].flatMap((_, i) => [
-      {
-        type: 'POT',
-        player: 1,
-        color: 'red',
-        points: 1,
-        timestamp: i * 2 + 100,
-        sequenceNumber: i * 2 + 10,
-      },
-      {
-        type: 'POT',
-        player: 1,
-        color: 'green',
-        points: 3,
-        timestamp: i * 2 + 101,
-        sequenceNumber: i * 2 + 11,
-      },
-    ]),
-    // Clearing colors alternating between players to maintain tie
-    ...['yellow', 'green', 'brown', 'blue', 'pink', 'black'].map((color, i) => ({
-      type: 'POT',
-      player: i % 2,
-      color: color,
-      points: i + 2,
-      timestamp: 300 + i,
-      sequenceNumber: 40 + i,
-    })),
-  ] as GameEvent[];

@@ -7,6 +7,8 @@ export interface GameState {
   currentBreak: number;
   isFreeBall: boolean;
   isRespot: boolean;
+  // What has to happen before the next shot of a re-spot, and who won the toss
+  respotStage?: 'toss' | 'choice';
   respotChoice?: Player;
   isOver: boolean;
   winner?: Player;
