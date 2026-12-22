@@ -109,3 +109,6 @@ export const retrySave = (gameId: string) => {
   const state = unsavedState(gameId);
   if (state) return writeRemoteState(state);
 };
+
+/** Retries every game with a failed save */
+export const retrySaves = () => Promise.all(Object.keys(get(failedSaves)).map(retrySave));

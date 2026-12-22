@@ -123,7 +123,14 @@
   </div>
 
   {#if statsHref}
-    <a href={statsHref} class="block text-blue-500 hover:underline">Head to head statistics</a>
+    <!-- Not preloaded on hover, the answer would be from before the result was saved -->
+    <a
+      href={statsHref}
+      data-sveltekit-preload-data="off"
+      class="block text-blue-500 hover:underline"
+    >
+      Head to head statistics
+    </a>
   {/if}
 
   <div class="mt-4 flex gap-2">

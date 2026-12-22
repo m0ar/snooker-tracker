@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   failedSaves,
   retrySave,
+  retrySaves,
   RETRY_DELAY_MS,
   SAVE_TIMEOUT_MS,
   unsavedState,
@@ -69,6 +70,23 @@ describe('writeRemoteState', () => {
     expect(get(failedSaves)['vs-failed'].retrying).toBe(true);
     await requests[1].answer(200);
     expect(get(failedSaves)['vs-failed']).toBeUndefined();
+  });
+
+  it('retries all failed games at once', async () => {
+    writeRemoteState(state('vs-first', 1));
+    writeRemoteState(state('vs-second', 1));
+    await requests[0].answer(401);
+    await requests[1].answer(401);
+
+    retrySaves();
+
+    expect(requests.slice(2).map((request) => request.body.gameId)).toEqual([
+      'vs-first',
+      'vs-second',
+    ]);
+    await requests[2].answer(200);
+    await requests[3].answer(200);
+    expect(get(failedSaves)).toEqual({});
   });
 
   it('tries once more by itself after a server error', async () => {
