@@ -1,16 +1,21 @@
 <script lang="ts">
   import { type SnookerStore } from '$lib/snooker-store';
   import { FOUL_POINTS } from '$lib/types';
-  const { store, onClose } = $props<{
-    store: SnookerStore;
-    onClose: () => void;
-  }>();
+  import { minimumFoulPoints } from '$lib/state-utils';
+  const {
+    store,
+    onClose,
+    disabled = false,
+  }: { store: SnookerStore; onClose: () => void; disabled?: boolean } = $props();
 
+  const allowedPoints = $derived(
+    FOUL_POINTS.filter((points) => points >= minimumFoulPoints($store.currentState)),
+  );
   let selectedPoints: (typeof FOUL_POINTS)[number] | null = $state(null);
   let lostBall = $state(false);
   let retakeShot = $state(false);
   const handleFoul = () => {
-    if (selectedPoints) {
+    if (!disabled && selectedPoints) {
       store.handleFoul(selectedPoints, lostBall, retakeShot);
       onClose();
     }
@@ -22,12 +27,13 @@
     <h2 class="mb-4 text-lg font-bold">Select Foul Points</h2>
 
     <div class="mb-4 grid grid-cols-2 gap-2">
-      {#each FOUL_POINTS as points}
+      {#each allowedPoints as points}
         <button
           class="rounded p-2 text-white"
           class:bg-red-500={selectedPoints !== points}
           class:bg-red-700={selectedPoints === points}
           onclick={() => (selectedPoints = points)}
+          {disabled}
         >
           {points} points
         </button>
@@ -36,13 +42,13 @@
 
     {#if $store.currentState.redsRemaining > 0}
       <label class="mb-4 flex items-center gap-2">
-        <input type="checkbox" class="h-4 w-4" bind:checked={lostBall} />
+        <input type="checkbox" class="h-4 w-4" bind:checked={lostBall} {disabled} />
         <span>Lost red ball</span>
       </label>
     {/if}
 
     <label class="mb-4 flex items-center gap-2">
-      <input type="checkbox" class="h-4 w-4" bind:checked={retakeShot} />
+      <input type="checkbox" class="h-4 w-4" bind:checked={retakeShot} {disabled} />
       <span>Retake shot</span>
     </label>
 
@@ -54,6 +60,7 @@
             handleFoul();
           }
         }}
+        {disabled}
       >
         Confirm
       </button>

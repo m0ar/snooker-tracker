@@ -1,5 +1,7 @@
+import { redirect } from '@sveltejs/kit';
 import type { PageLoad } from './$types';
 
-export const load: PageLoad = async () => {
-  return { initialState: undefined };
+/** New games must be created by the authenticated server endpoint from the home setup. */
+export const load: PageLoad = () => {
+  redirect(307, '/');
 };

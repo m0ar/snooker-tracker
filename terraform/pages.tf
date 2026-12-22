@@ -19,7 +19,7 @@ resource "cloudflare_pages_project" "snooker" {
   }
 
   build_config {
-    build_command       = "npm run build"
+    build_command       = "npm run build:pages"
     destination_dir     = ".svelte-kit/cloudflare"
     root_dir            = null
   }
@@ -36,6 +36,9 @@ resource "cloudflare_pages_project" "snooker" {
       usage_model       = "standard"
       kv_namespaces = {
         GAME_STATES = cloudflare_workers_kv_namespace.ongoing_games.id
+      }
+      d1_databases = {
+        HISTORY_DB = cloudflare_d1_database.snooker_history.id
       }
     }
   }

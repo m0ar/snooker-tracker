@@ -14,10 +14,31 @@ export interface GameState {
   highestBreaks?: [number, number];
 }
 
+export interface GameParticipant {
+  /** Stable D1 identity. Never accepted from the browser when a tracked game is created. */
+  userId: string;
+  /** Display-name snapshot used for this game's labels. */
+  username: string;
+}
+
 export interface PersistedGame {
   gameId: string;
   events: GameEvent[];
-  // Could add metadata like startTime, players, etc
+  /** Present together only when returned from the authoritative tracked-game D1 row. */
+  creatorId?: string;
+  participants?: [GameParticipant, GameParticipant];
+  /** Optimistic concurrency token for an authoritative tracked game. */
+  revision?: number;
+  /** Server-derived opponent consent time; null means gameplay remains locked. */
+  opponentAcceptedAt?: number | null;
+}
+
+export type PlayerNames = [string, string];
+
+export function playerNamesForGame(game?: Pick<PersistedGame, 'participants'>): PlayerNames {
+  return game?.participants
+    ? [game.participants[0].username, game.participants[1].username]
+    : ['Player 1', 'Player 2'];
 }
 
 export type GameEvent = {

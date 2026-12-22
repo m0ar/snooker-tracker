@@ -3,4 +3,6 @@
   const { data } = $props();
 </script>
 
-<GameComponent {data} />
+{#key data.initialState?.gameId ?? 'new-game'}
+  <GameComponent {data} />
+{/key}

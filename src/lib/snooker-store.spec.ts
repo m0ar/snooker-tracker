@@ -332,6 +332,31 @@ describe('snooker store', () => {
       expect(state.currentState.isFreeBall).toBe(false);
     });
 
+    it('refuses a penalty below the ordered color ball-on value', () => {
+      const store = createSnookerStore(
+        { gameId: 'test', events: [] },
+        {
+          currentPlayer: 0,
+          scores: [20, 15],
+          currentBreak: 0,
+          onRed: false,
+          redsRemaining: 0,
+          colorsRemaining: 1,
+          isFreeBall: false,
+          isRespot: false,
+          isOver: false,
+        },
+        { canPersist: false },
+      );
+
+      store.handleFoul(4, false, false);
+      expect(store.getState().events).toHaveLength(0);
+      store.handleFoul(7, false, false);
+      expect(store.getState().events).toHaveLength(1);
+      expect(store.getState().currentState).toMatchObject({ isOver: true, winner: 1 });
+      store.dispose();
+    });
+
     it('handles foul on color in end game', () => {
       const store = createSnookerStore(
         {
@@ -351,7 +376,7 @@ describe('snooker store', () => {
         },
       );
 
-      store.handleFoul(5, true, false);
+      store.handleFoul(5, false, false);
 
       const state = store.getState();
       expect(state.currentState.scores).toEqual([20, 20]);
@@ -389,6 +414,65 @@ describe('snooker store', () => {
   });
 
   describe('respot black', () => {
+    it('blocks ordinary actions and out-of-order choice while toss is pending', () => {
+      const store = createSnookerStore(
+        { gameId: 'test', events: [] },
+        {
+          currentPlayer: 0,
+          scores: [50, 50],
+          currentBreak: 0,
+          onRed: false,
+          redsRemaining: 0,
+          colorsRemaining: 1,
+          isFreeBall: false,
+          isRespot: true,
+          isOver: false,
+        },
+        { canPersist: false },
+      );
+
+      store.handlePot('black', 7);
+      store.handleMiss();
+      store.handleFoul(7, false, false);
+      store.chooseRespotTurn(true);
+      expect(store.getState().events).toHaveLength(0);
+
+      store.tossForRespot();
+      expect(store.getState().events).toHaveLength(1);
+      store.tossForRespot();
+      expect(store.getState().events).toHaveLength(1);
+      store.dispose();
+    });
+
+    it('blocks ordinary actions during choice and resumes black after the choice', () => {
+      const store = createSnookerStore(
+        { gameId: 'test', events: [] },
+        {
+          currentPlayer: 0,
+          scores: [50, 50],
+          currentBreak: 0,
+          onRed: false,
+          redsRemaining: 0,
+          colorsRemaining: 1,
+          isFreeBall: false,
+          isRespot: true,
+          isOver: false,
+          respotChoice: 0,
+        },
+        { canPersist: false },
+      );
+
+      store.handlePot('black', 7);
+      store.handleMiss();
+      store.handleFoul(7, false, false);
+      expect(store.getState().events).toHaveLength(0);
+      store.chooseRespotTurn(true);
+      store.handlePot('black', 7);
+      expect(store.getState().events.map(({ type }) => type)).toEqual(['RESPOT_CHOICE', 'POT']);
+      expect(store.getState().currentState).toMatchObject({ isOver: true, winner: 0 });
+      store.dispose();
+    });
+
     it('enters respot on tie after final black', () => {
       const store = createSnookerStore(
         {
@@ -485,11 +569,12 @@ describe('snooker store', () => {
           redsRemaining: 0,
           colorsRemaining: 1,
           isFreeBall: false,
-          isRespot: true,
+          isRespot: false,
           isOver: false,
         },
       );
 
+      // The toss and choice are complete; only the respotted black remains in play.
       store.handlePot('black', 7);
 
       const state = store.getState();
@@ -560,15 +645,16 @@ describe('snooker store', () => {
     });
 
     it('undoing a respot choice restores respot toss state', () => {
+      const tied = makeTie();
       const store = createSnookerStore({
         gameId: 'test',
         events: [
-          ...makeTie(),
+          ...tied,
           {
             type: 'RESPOT_TOSS_WINNER',
             player: 0,
-            timestamp: 300,
-            sequenceNumber: 37,
+            timestamp: tied.length,
+            sequenceNumber: tied.length,
           },
         ],
       });
@@ -577,9 +663,6 @@ describe('snooker store', () => {
       store.undoLastEvent();
 
       const state = store.getState();
-      console.log('state:', JSON.stringify(state, undefined, 2));
-
-      // This should probably be undefined, but it'll be re-set
       expect(state.currentState.respotChoice).toBe(0);
       expect(state.currentState.isRespot).toBe(true);
     });
@@ -602,54 +685,30 @@ describe('snooker store', () => {
   });
 });
 
-// this is.. dumb
-const makeTie = () =>
-  [
-    // Player 0: red + black (8 points) x 5 = 40 points
-    ...[...Array(5)].flatMap((_, i) => [
-      {
-        type: 'POT',
-        player: 0,
-        color: 'red',
-        points: 1,
-        timestamp: i * 2,
-        sequenceNumber: i * 2,
-      },
-      {
-        type: 'POT',
-        player: 0,
-        color: 'black',
-        points: 7,
-        timestamp: i * 2 + 1,
-        sequenceNumber: i * 2 + 1,
-      },
-    ]),
-    // Player 1: remaining reds + green to tie at 40
-    ...[...Array(10)].flatMap((_, i) => [
-      {
-        type: 'POT',
-        player: 1,
-        color: 'red',
-        points: 1,
-        timestamp: i * 2 + 100,
-        sequenceNumber: i * 2 + 10,
-      },
-      {
-        type: 'POT',
-        player: 1,
-        color: 'green',
-        points: 3,
-        timestamp: i * 2 + 101,
-        sequenceNumber: i * 2 + 11,
-      },
-    ]),
-    // Clearing colors alternating between players to maintain tie
-    ...['yellow', 'green', 'brown', 'blue', 'pink', 'black'].map((color, i) => ({
-      type: 'POT',
-      player: i % 2,
-      color: color,
-      points: i + 2,
-      timestamp: 300 + i,
-      sequenceNumber: 40 + i,
-    })),
-  ] as GameEvent[];
+type NewEvent = GameEvent extends infer Event
+  ? Event extends GameEvent
+    ? Omit<Event, 'timestamp' | 'sequenceNumber'>
+    : never
+  : never;
+
+const makeTie = (): GameEvent[] => {
+  const events: GameEvent[] = [];
+  const append = (event: NewEvent) =>
+    events.push({ ...event, timestamp: events.length, sequenceNumber: events.length } as GameEvent);
+  for (let index = 0; index < 21; index += 1)
+    append({ type: 'FOUL', player: 0, points: 7, lostBall: false, retakeShot: true });
+  for (let index = 0; index < 15; index += 1) {
+    append({ type: 'POT', player: 0, color: 'red', points: 1 });
+    append({ type: 'POT', player: 0, color: 'black', points: 7 });
+  }
+  for (const [color, points] of [
+    ['yellow', 2],
+    ['green', 3],
+    ['brown', 4],
+    ['blue', 5],
+    ['pink', 6],
+    ['black', 7],
+  ] as const)
+    append({ type: 'POT', player: 0, color, points });
+  return events;
+};

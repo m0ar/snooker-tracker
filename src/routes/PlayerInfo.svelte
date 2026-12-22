@@ -1,11 +1,17 @@
 <script lang="ts">
   import type { Player } from '$lib/types';
 
-  const { playerId, isPlaying, score } = $props<{
+  const {
+    playerId,
+    name,
+    isPlaying,
+    score,
+  }: {
     playerId: Player;
+    name?: string;
     isPlaying: boolean;
     score: number;
-  }>();
+  } = $props();
 </script>
 
 <div
@@ -16,7 +22,7 @@
   class:shadow-md={isPlaying}
 >
   <div class="whitespace-nowrap text-xl font-bold" class:text-blue-600={isPlaying}>
-    Player {playerId + 1}
+    {name ?? `Player ${playerId + 1}`}
   </div>
   <div class="text-3xl">{score}</div>
 </div>

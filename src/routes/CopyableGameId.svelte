@@ -1,7 +1,5 @@
 <script lang="ts">
-  const { gameId } = $props<{
-    gameId: string;
-  }>();
+  const { gameId }: { gameId: string } = $props();
 
   let copied = $state(false);
 
