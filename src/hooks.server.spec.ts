@@ -30,6 +30,24 @@ describe('handle', () => {
     expect(log).toHaveBeenCalled();
   });
 
+  it.each(['/game', '/game/[id]'])('does not look up the session for %s', async (route) => {
+    const prepare = vi.fn();
+    const event = {
+      locals: {} as App.Locals,
+      platform: { env: { DB: { prepare } } },
+      cookies: { get: () => 'some-token' },
+      route: { id: route },
+      params: {},
+    };
+
+    await handle({
+      event: event as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: async () => new Response('ok'),
+    });
+
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['some-anonymous-game', 0],
     ['vs-player-game', 1],

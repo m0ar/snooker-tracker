@@ -43,6 +43,19 @@ describe('saving', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it('sends a delayed save at once when flushed, and only once', () => {
+    const store = createSnookerStore({ gameId: 'vs-test', events: [] });
+    store.flush();
+    store.handleMiss();
+
+    store.flush();
+    store.flush();
+    vi.advanceTimersByTime(5_000);
+
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0][0].events).toHaveLength(1);
+  });
+
   it('still saves a new anonymous game', () => {
     createSnookerStore();
     vi.advanceTimersByTime(1_000);

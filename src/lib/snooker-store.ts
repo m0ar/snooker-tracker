@@ -28,6 +28,7 @@ export interface SnookerStore extends Writable<Store> {
   resetGame: () => void;
   getState: () => Store;
   undoLastEvent: () => void;
+  flush: () => void;
 }
 
 export const createSnookerStore = (
@@ -62,6 +63,8 @@ export const createSnookerStore = (
   let currentStore: Store;
 
   let saveTimeout: NodeJS.Timeout;
+  // The delayed save, while there is one
+  let pendingSave: (() => void) | undefined;
   let previous = { gameId: initial.gameId, isOver: currentState.isOver };
   // Games between players are created on the server, nothing to save until they change
   let skipSave = isPlayerGameId(initial.gameId);
@@ -78,9 +81,15 @@ export const createSnookerStore = (
       return;
     }
 
-    const save = () => writeRemoteState({ gameId: store.gameId, events: store.events });
+    const save = () => {
+      pendingSave = undefined;
+      writeRemoteState({ gameId: store.gameId, events: store.events });
+    };
     if (immediately) save();
-    else saveTimeout = setTimeout(save, 1_000);
+    else {
+      pendingSave = save;
+      saveTimeout = setTimeout(save, 1_000);
+    }
   });
 
   const appendEvent = (store: Store, event: Omit<GameEvent, 'timestamp' | 'sequenceNumber'>) => {
@@ -207,6 +216,13 @@ export const createSnookerStore = (
     },
 
     getState: (): Store => currentStore,
+
+    // Sends a delayed save at once, so that reopening a game between players sees it
+    flush: () => {
+      if (!pendingSave || !isPlayerGameId(currentStore.gameId)) return;
+      clearTimeout(saveTimeout);
+      pendingSave();
+    },
   };
 
   return {

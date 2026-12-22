@@ -24,10 +24,11 @@ export const handle: Handle = async ({ event, resolve }) => {
   event.locals.user = null;
 
   const token = event.cookies.get(SESSION_COOKIE);
-  // Anonymous games never touch the database
+  // Anonymous games never touch the database, and the game pages have no use for the user
   const anonymousGame =
     event.route.id === '/api/game/[id]' && !isPlayerGameId(event.params.id ?? '');
-  if (token && event.locals.db && !anonymousGame) {
+  const gamePage = event.route.id === '/game' || event.route.id?.startsWith('/game/');
+  if (token && event.locals.db && !anonymousGame && !gamePage) {
     try {
       event.locals.user = await getSessionUser(event.locals.db, token);
     } catch (err) {

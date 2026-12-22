@@ -2,11 +2,10 @@
   import { createSnookerStore } from '$lib/snooker-store';
   import { colors } from '$lib/types';
   import { getColors, playerName } from '$lib/state-utils';
-  import { unsavedState } from '$lib/api';
   import { isPlayerGameId } from '$lib/game-id';
   import FoulDialogue from '../FoulDialogue.svelte';
   import { onMount } from 'svelte';
-  import { goto, replaceState } from '$app/navigation';
+  import { beforeNavigate, goto, replaceState } from '$app/navigation';
   import { page } from '$app/stores';
   import EventList from '../EventList.svelte';
   import CopyableGameId from '../CopyableGameId.svelte';
@@ -16,9 +15,9 @@
   const { data } = $props();
   // Only set for games between known players
   const names: [string, string] | undefined = data.initialState?.players;
-  // Carry on from a state that has yet to reach the server, rather than from an older one
-  const unsaved = data.initialState && unsavedState(data.initialState.gameId);
-  const store = createSnookerStore(unsaved ?? data.initialState);
+  const store = createSnookerStore(data.initialState);
+  // Before the next page loads, which may be this game again
+  beforeNavigate(() => store.flush());
   const game = $derived($store.currentState);
   const colorsOn = $derived(getColors().slice(-game.colorsRemaining));
   let showFoulDialog = $state(false);

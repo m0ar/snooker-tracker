@@ -1,6 +1,13 @@
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { failedSaves, retrySave, RETRY_DELAY_MS, unsavedState, writeRemoteState } from './api';
+import {
+  failedSaves,
+  retrySave,
+  RETRY_DELAY_MS,
+  SAVE_TIMEOUT_MS,
+  unsavedState,
+  writeRemoteState,
+} from './api';
 import type { PersistedGame } from './types';
 
 const state = (gameId: string, timestamp: number): PersistedGame => ({
@@ -16,7 +23,9 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   requests = [];
   vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
-    return new Promise<Response>((resolve) => {
+    return new Promise<Response>((resolve, reject) => {
+      // As the real fetch does
+      init.signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')));
       requests.push({
         body: JSON.parse(init.body as string),
         answer: async (status) => {
@@ -71,10 +80,49 @@ describe('writeRemoteState', () => {
     expect(get(failedSaves)['vs-busy']).toMatchObject({ status: 500 });
   });
 
-  it('does not report failures of anonymous games', async () => {
-    writeRemoteState(state('some-anonymous-game', 1));
-    await requests[0].answer(400);
+  it('lets a newer state replace a pending retry', async () => {
+    writeRemoteState(state('vs-replaced', 1));
+    await requests[0].answer(500);
+    writeRemoteState(state('vs-replaced', 2));
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
 
+    expect(requests).toHaveLength(2);
+    expect(requests[1].body).toEqual(state('vs-replaced', 2));
+    await requests[1].answer(200);
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    expect(requests).toHaveLength(2);
+    expect(get(failedSaves)['vs-replaced']).toBeUndefined();
+  });
+
+  it('gives up on a request that is never answered', async () => {
+    writeRemoteState(state('vs-hanging', 1));
+
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS + RETRY_DELAY_MS);
+    expect(requests).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS);
+    expect(get(failedSaves)['vs-hanging']).toMatchObject({ status: 0, retrying: false });
+  });
+
+  it('reports a hanging save at once, and moves on to the newer state', async () => {
+    writeRemoteState(state('vs-stuck', 1));
+    writeRemoteState(state('vs-stuck', 2));
+
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS + RETRY_DELAY_MS);
+
+    expect(get(failedSaves)['vs-stuck']).toMatchObject({ state: state('vs-stuck', 2) });
+    expect(requests[1].body).toEqual(state('vs-stuck', 2));
+    await requests[1].answer(200);
+    expect(get(failedSaves)['vs-stuck']).toBeUndefined();
+  });
+
+  it('sends each save of an anonymous game on its own, once', async () => {
+    writeRemoteState(state('some-anonymous-game', 1));
+    writeRemoteState(state('some-anonymous-game', 2));
+
+    expect(requests).toHaveLength(2);
+    await requests[0].answer(500);
+    await vi.advanceTimersByTimeAsync(SAVE_TIMEOUT_MS);
+    expect(requests).toHaveLength(2);
     expect(get(failedSaves)['some-anonymous-game']).toBeUndefined();
   });
 });

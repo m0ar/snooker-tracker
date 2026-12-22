@@ -12,7 +12,7 @@
 
 <div
   class="min-w-0 rounded-lg border-2 p-3 text-center transition-all duration-200 ease-in-out"
-  class:max-w-[38%]={name}
+  class:flex-1={name}
   class:border-transparent={!isPlaying}
   class:border-blue-500={isPlaying}
   class:bg-blue-50={isPlaying}

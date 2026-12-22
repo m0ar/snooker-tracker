@@ -3,4 +3,7 @@
   const { data } = $props();
 </script>
 
-<GameComponent {data} />
+<!-- A new component for each game, as its state is only read once -->
+{#key data.initialState?.gameId}
+  <GameComponent {data} />
+{/key}

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { addEndGameStatsToState, createInitialState } from './state-utils';
 import { playRespot, playTie } from './test-frames';
+import type { GameEvent } from './types';
 
 vi.mock('./api', () => ({ writeRemoteState: vi.fn() }));
 
@@ -20,5 +22,24 @@ describe('break statistics', () => {
     const { currentState } = playTie('test').getState();
 
     expect(currentState).toMatchObject({ isRespot: true, isOver: false, scores: [49, 49] });
+  });
+
+  const at = { player: 0, timestamp: 1, sequenceNumber: 0 } as const;
+  const black: GameEvent = { ...at, type: 'POT', color: 'black', points: 7 };
+  const foul = { ...at, type: 'FOUL', points: 4, lostBall: false } as const;
+
+  it.each<[string, GameEvent]>([
+    ['a miss', { ...at, type: 'MISS' }],
+    ['a foul', { ...foul, retakeShot: false }],
+    ['a foul with a retake', { ...foul, retakeShot: true }],
+    ['a toss', { ...at, type: 'RESPOT_TOSS_WINNER' }],
+    ['a toss choice', { ...at, type: 'RESPOT_CHOICE', goFirst: true }],
+  ])('ends a break at %s, even if the same player pots next', (_, between) => {
+    const events = [black, black, between, black];
+
+    expect(addEndGameStatsToState({ currentState: createInitialState(), events })).toMatchObject({
+      longestBreaks: [2, 0],
+      highestBreaks: [14, 0],
+    });
   });
 });
