@@ -264,14 +264,18 @@ Automatically deploys to Cloudflare Pages, sending `main` to [snooker.hubinette.
 Cloudflare Pages detects the repository's `.nvmrc` during dependency installation and production
 builds, so the build image uses Node.js `24.23.0`. Do not configure a different `NODE_VERSION` in the
 Pages build environment; if an explicit dashboard override is required, it must also be `24.23.0`.
-The build command is `npm run build`, and the direct Cloudflare adapter writes the deployable Pages
-artifact to `.svelte-kit/cloudflare` as configured by Terraform. Verify a clean Pages build's static
-routing and merged security policy with:
+Terraform configures the Pages build command as `npm run build:pages`. It runs Vite and then validates
+the direct Cloudflare adapter's deployable artifact in `.svelte-kit/cloudflare`, so routing or merged
+security-policy drift fails the deployment build. Verify the same path from a clean build directory
+with:
 
 ```bash
-rm -rf .svelte-kit/cloudflare
-CF_PAGES=1 npm run build
-npm run check:pages-artifact
+rm -rf .svelte-kit
+CF_PAGES=1 npm run build:pages
+npm run test:pages-artifact
 ```
+
+`npm run build` remains available as an unvalidated local Vite build; deployment automation must use
+`npm run build:pages`.
 
 The deployment configuration is managed in [./terraform](terraform).

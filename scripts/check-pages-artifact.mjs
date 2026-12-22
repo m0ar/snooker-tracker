@@ -6,6 +6,7 @@ const EXPECTED_EXCLUDE = ['/_app/version.json', '/_app/immutable/*', '/favicon.p
 const APP_PATTERN = '/_app/*';
 const IMMUTABLE_PATTERN = '/_app/immutable/*';
 const FAVICON_PATTERN = '/favicon.png';
+const EXPECTED_HEADER_PATTERNS = [APP_PATTERN, IMMUTABLE_PATTERN, FAVICON_PATTERN];
 
 const expectedPolicies = new Map([
   ['x-content-type-options', 'nosniff'],
@@ -73,15 +74,52 @@ function parseHeaderBlocks(source) {
   return blocks;
 }
 
+/** @param {ReturnType<typeof parseHeaderBlocks>} blocks */
+function requireExactHeaderPatterns(blocks) {
+  const patterns = blocks.map((block) => block.pattern);
+  const counts = new Map();
+  for (const pattern of patterns) counts.set(pattern, (counts.get(pattern) ?? 0) + 1);
+
+  const missing = EXPECTED_HEADER_PATTERNS.filter((pattern) => !counts.has(pattern));
+  const unexpected = [
+    ...new Set(patterns.filter((pattern) => !EXPECTED_HEADER_PATTERNS.includes(pattern))),
+  ];
+  const duplicates = [...counts.entries()]
+    .filter(([, count]) => count !== 1)
+    .map(([pattern]) => pattern);
+
+  if (
+    missing.length ||
+    unexpected.length ||
+    duplicates.length ||
+    patterns.length !== EXPECTED_HEADER_PATTERNS.length
+  ) {
+    const details = [
+      missing.length
+        ? `missing ${missing.map((pattern) => JSON.stringify(pattern)).join(', ')}`
+        : '',
+      unexpected.length
+        ? `unexpected ${unexpected.map((pattern) => JSON.stringify(pattern)).join(', ')}`
+        : '',
+      duplicates.length
+        ? `duplicate ${duplicates.map((pattern) => JSON.stringify(pattern)).join(', ')}`
+        : '',
+    ].filter(Boolean);
+    fail(
+      `_headers route patterns must be exactly ${JSON.stringify(EXPECTED_HEADER_PATTERNS)} once each ` +
+        `(${details.join('; ')})`,
+    );
+  }
+}
+
 /**
  * @param {ReturnType<typeof parseHeaderBlocks>} blocks
  * @param {string} pattern
  */
 function oneBlockFor(blocks, pattern) {
-  const matching = blocks.filter((block) => block.pattern === pattern);
-  if (matching.length === 0) fail(`missing ${pattern} header route`);
-  if (matching.length !== 1) fail(`${pattern} header route must occur exactly once`);
-  return matching[0];
+  const block = blocks.find((candidate) => candidate.pattern === pattern);
+  if (!block) fail(`missing ${pattern} header route`);
+  return block;
 }
 
 /**
@@ -116,6 +154,8 @@ function requireSingleSetting(block, name, expectedValue) {
  * @param {ReturnType<typeof parseHeaderBlocks>} blocks
  */
 function validateHeaders(blocks) {
+  requireExactHeaderPatterns(blocks);
+
   const app = oneBlockFor(blocks, APP_PATTERN);
   const immutable = oneBlockFor(blocks, IMMUTABLE_PATTERN);
   const favicon = oneBlockFor(blocks, FAVICON_PATTERN);
@@ -259,6 +299,36 @@ function runSelfTest(headersSource, routesSource) {
     /unexpected "\/login"/,
   );
 
+  requireProbeFailure(
+    'specific header override block',
+    () =>
+      validateArtifact(
+        `${headersSource.trimEnd()}\n\n/_app/immutable/chunks/*\n  ! Content-Security-Policy\n`,
+        routesSource,
+      ),
+    /unexpected "\/_app\/immutable\/chunks\/\*"/,
+  );
+
+  requireProbeFailure(
+    'extra broad header block',
+    () =>
+      validateArtifact(
+        `${headersSource.trimEnd()}\n\n/*\n  ! Content-Security-Policy\n`,
+        routesSource,
+      ),
+    /unexpected "\/\*"/,
+  );
+
+  requireProbeFailure(
+    'duplicate header pattern',
+    () =>
+      validateArtifact(
+        `${headersSource.trimEnd()}\n\n/favicon.png\n  X-Content-Type-Options: nosniff\n`,
+        routesSource,
+      ),
+    /duplicate "\/favicon\.png"/,
+  );
+
   /**
    * @param {string} label
    * @param {(blocks: ReturnType<typeof parseHeaderBlocks>) => void} mutate
@@ -281,7 +351,7 @@ function runSelfTest(headersSource, routesSource) {
       if (index === -1) throw new Error('Self-test fixture has no immutable block');
       blocks.splice(index, 1);
     },
-    /missing \/_app\/immutable\/\* header route/,
+    /missing "\/_app\/immutable\/\*"/,
   );
 
   probeHeaders(
@@ -331,8 +401,8 @@ if (selfTest) {
   runSelfTest(headersSource, routesSource);
   console.log(
     `Cloudflare Pages validator self-test passed against ${artifactDirectory}: real artifact accepted; ` +
-      'extra /login exclusion, missing immutable block, missing cache removal, missing app no-cache, ' +
-      'and missing immutable cache setting rejected',
+      'extra /login exclusion; specific override, broad, and duplicate header blocks; missing immutable ' +
+      'block; missing cache removal; missing app no-cache; and missing immutable cache setting rejected',
   );
 } else {
   validateArtifact(headersSource, routesSource);

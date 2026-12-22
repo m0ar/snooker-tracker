@@ -19,7 +19,7 @@ resource "cloudflare_pages_project" "snooker" {
   }
 
   build_config {
-    build_command       = "npm run build"
+    build_command       = "npm run build:pages"
     destination_dir     = ".svelte-kit/cloudflare"
     root_dir            = null
   }
