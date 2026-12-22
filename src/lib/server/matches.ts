@@ -13,11 +13,17 @@ type MatchPlayer = { userId: string; name: string } | { userId: null; name: stri
 export interface Match {
   gameId: string;
   players: [MatchPlayer, MatchPlayer];
+  completedAt: number | null;
 }
 
 type NewMatch = { ok: true; gameId: string } | { ok: false; error: string };
 
 const failure = (error: string): NewMatch => ({ ok: false, error });
+
+const cleanGuestName = (name: string) => name.trim().normalize();
+
+/** Guests are told apart by this, whatever the spelling */
+export const guestKey = (name: string) => cleanGuestName(name).toLowerCase();
 
 async function resolveOpponent(
   db: D1Database,
@@ -25,7 +31,7 @@ async function resolveOpponent(
   opponent: Opponent,
 ): Promise<MatchPlayer | string> {
   if (opponent.type === 'guest') {
-    const name = opponent.name.trim().normalize();
+    const name = cleanGuestName(opponent.name);
     const length = [...name].length;
     if (length < 1 || length > GUEST_NAME_MAX_LENGTH || /\p{Cc}/u.test(name)) {
       return `Guest name must be 1-${GUEST_NAME_MAX_LENGTH} characters`;
@@ -40,7 +46,7 @@ async function resolveOpponent(
 }
 
 const playerColumns = ({ userId, name }: MatchPlayer) =>
-  userId === null ? [null, name, name.toLowerCase()] : [userId, null, null];
+  userId === null ? [null, name, guestKey(name)] : [userId, null, null];
 
 /** Inserts the match and seeds the empty game */
 export async function createMatch(
@@ -91,18 +97,26 @@ export async function getMatch(db: D1Database, gameId: string): Promise<Match | 
   const row = await db
     .prepare(
       `SELECT player0_user_id AS id0, coalesce(u0.username, player0_guest_name) AS name0,
-              player1_user_id AS id1, coalesce(u1.username, player1_guest_name) AS name1
+              player1_user_id AS id1, coalesce(u1.username, player1_guest_name) AS name1,
+              completed_at
        FROM matches
        LEFT JOIN users u0 ON u0.id = player0_user_id
        LEFT JOIN users u1 ON u1.id = player1_user_id
        WHERE game_id = ?`,
     )
     .bind(gameId)
-    .first<{ id0: string | null; name0: string; id1: string | null; name1: string }>();
+    .first<{
+      id0: string | null;
+      name0: string;
+      id1: string | null;
+      name1: string;
+      completed_at: number | null;
+    }>();
 
   if (!row) return null;
   return {
     gameId,
+    completedAt: row.completed_at,
     players: [
       { userId: row.id0, name: row.name0 },
       { userId: row.id1, name: row.name1 },

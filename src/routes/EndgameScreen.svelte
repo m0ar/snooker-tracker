@@ -2,10 +2,11 @@
   import { calculateScoreBreakdown, playerName } from '$lib/state-utils';
   import type { GameState, GameEvent, Player } from '$lib/types';
 
-  const { game, events, names, onUndo, onNewGame } = $props<{
+  const { game, events, names, statsHref, onUndo, onNewGame } = $props<{
     game: GameState;
     events: GameEvent[];
     names?: [string, string];
+    statsHref?: string;
     onUndo: () => void;
     onNewGame: () => void;
   }>();
@@ -120,6 +121,10 @@
       </div>
     {/each}
   </div>
+
+  {#if statsHref}
+    <a href={statsHref} class="block text-blue-500 hover:underline">Head to head statistics</a>
+  {/if}
 
   <div class="mt-4 flex gap-2">
     <button

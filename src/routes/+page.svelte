@@ -36,6 +36,7 @@
   <div class="mb-4 flex items-center justify-between gap-2 text-sm">
     {#if data.user}
       <span>Signed in as <strong>{data.user.username}</strong></span>
+      <a href="/stats" class="text-blue-500 hover:underline">Statistics</a>
       <form method="POST" action="?/logout" use:enhance>
         <button class="text-blue-500 hover:underline">Log out</button>
       </form>

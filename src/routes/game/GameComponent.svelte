@@ -61,6 +61,7 @@
       {game}
       events={$store.events}
       {names}
+      statsHref={isPlayerGameId($store.gameId) ? `/stats/game/${$store.gameId}` : undefined}
       onUndo={() => store.undoLastEvent()}
       onNewGame={startNewGame}
     />

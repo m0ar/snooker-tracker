@@ -4,6 +4,10 @@ Your snooker game companion, tracking scores and compiling performance metrics t
 
 Built as a progressive web app using Svelte/SvelteKit, running on Cloudflare Pages and Cloudflare Workers, using Durable Objects and KV for game states, and D1 for historical results for analysis.
 
+## Accounts and statistics 📊
+
+Playing needs no account. Signed in users can also start a game against another user, or against a named guest. Only the players of such a game can change it, and once it is over the result is recorded. The statistics pages show the record against each opponent, from finished games only. Guests are private to the user who played them, and are told apart by name, regardless of case.
+
 ## Developing 🧑‍💻
 
 Running the dev server:
