@@ -106,6 +106,7 @@ export const createSnookerStore = (
           creatorId: store.creatorId,
           participants: store.participants,
           revision: store.revision,
+          opponentAcceptedAt: store.opponentAcceptedAt ?? null,
         }
       : {}),
   });

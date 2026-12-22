@@ -92,6 +92,15 @@ export const POST: RequestHandler = async ({ request, params, platform, locals }
     if (locals.user.id !== existing.creatorId) {
       return json({ error: 'This game cannot be updated' }, { status: 403, headers });
     }
+    if (existing.opponentAcceptedAt === null) {
+      return json(
+        {
+          error: 'The opponent must accept this invitation before scoring can begin',
+          code: 'opponent_acceptance_required',
+        },
+        { status: 409, headers },
+      );
+    }
 
     const body = await readBoundedGame(request);
     if (!body.ok) return json({ error: body.message }, { status: body.status, headers });
@@ -120,6 +129,14 @@ export const POST: RequestHandler = async ({ request, params, platform, locals }
         return json({ error: 'Game not found' }, { status: 404, headers });
       case 'forbidden':
         return json({ error: 'This game cannot be updated' }, { status: 403, headers });
+      case 'pending-acceptance':
+        return json(
+          {
+            error: 'The opponent must accept this invitation before scoring can begin',
+            code: 'opponent_acceptance_required',
+          },
+          { status: 409, headers },
+        );
       case 'conflict':
         return json(
           { error: 'Game changed elsewhere; reload before saving again' },

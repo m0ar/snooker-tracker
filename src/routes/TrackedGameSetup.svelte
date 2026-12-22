@@ -62,7 +62,7 @@
 <section class="rounded-lg bg-white p-6 shadow-lg" aria-labelledby="tracked-game-heading">
   <h2 id="tracked-game-heading" class="text-xl font-bold">Start a named game</h2>
   <p class="mt-1 text-sm text-gray-600">
-    Find a different registered player. You will control scoring for this game.
+    Find a different registered player. You will control scoring after they accept the invitation.
   </p>
 
   <form class="mt-4 flex gap-2" onsubmit={search}>

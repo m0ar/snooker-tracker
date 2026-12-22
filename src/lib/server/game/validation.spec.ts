@@ -24,6 +24,7 @@ const tracked: PersistedGame = {
     { userId: 'user-2', username: 'Bob' },
   ],
   revision: 0,
+  opponentAcceptedAt: null,
 };
 
 function atFinalBlack(foulCount: number): GameEvent[] {

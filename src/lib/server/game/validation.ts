@@ -91,7 +91,10 @@ function isParticipant(value: unknown): boolean {
 
 export function isTrackedGame(game: PersistedGame): boolean {
   return (
-    game.creatorId !== undefined || game.participants !== undefined || game.revision !== undefined
+    game.creatorId !== undefined ||
+    game.participants !== undefined ||
+    game.revision !== undefined ||
+    game.opponentAcceptedAt !== undefined
   );
 }
 
@@ -107,7 +110,9 @@ export function hasValidTrackedIdentity(game: PersistedGame): boolean {
     game.participants[0].userId !== game.participants[1].userId &&
     game.participants.some((participant) => participant.userId === game.creatorId) &&
     isInteger(game.revision) &&
-    game.revision >= 0
+    game.revision >= 0 &&
+    (game.opponentAcceptedAt === null ||
+      (isInteger(game.opponentAcceptedAt) && game.opponentAcceptedAt >= 0))
   );
 }
 
@@ -117,7 +122,8 @@ export function sameTrackedIdentity(left: PersistedGame, right: PersistedGame): 
     left.participants?.[0]?.userId === right.participants?.[0]?.userId &&
     left.participants?.[0]?.username === right.participants?.[0]?.username &&
     left.participants?.[1]?.userId === right.participants?.[1]?.userId &&
-    left.participants?.[1]?.username === right.participants?.[1]?.username
+    left.participants?.[1]?.username === right.participants?.[1]?.username &&
+    left.opponentAcceptedAt === right.opponentAcceptedAt
   );
 }
 
@@ -141,6 +147,7 @@ export function validatePersistedGame(value: unknown): value is PersistedGame {
         'creatorId',
         'participants',
         'revision',
+        'opponentAcceptedAt',
       ]) && hasValidTrackedIdentity(game)
     );
   }

@@ -13,7 +13,13 @@
 
   const { data } = $props();
   const { initialState, user } = untrack(() => data);
-  const canScore = initialState?.creatorId === user?.id;
+  const initialAcceptedAt = initialState?.opponentAcceptedAt ?? null;
+  let acceptedAt = $state<number | null>(initialAcceptedAt);
+  const isTracked = initialState?.creatorId !== undefined;
+  const isOpponent = initialState?.participants?.[1]?.userId === user?.id;
+  const isCreator = initialState?.creatorId === user?.id;
+  // A creator reloads after acceptance, while an opponent stays read-only after accepting in place.
+  const canScore = isCreator && initialAcceptedAt !== null;
   const store = createSnookerStore(initialState, undefined, { canPersist: canScore });
   const game = $derived($store.currentState);
   const playerNames = $derived(playerNamesForGame($store));
@@ -22,7 +28,34 @@
   let showFoulDialog = $state(false);
   let startingNext = $state(false);
   let nextGameError = $state('');
+  let acceptingInvitation = $state(false);
+  let invitationError = $state('');
+  let refreshing = $state(false);
   let unregisterSave: (() => void) | undefined;
+
+  async function acceptInvitation() {
+    if (!initialState?.gameId) return;
+    acceptingInvitation = true;
+    invitationError = '';
+    try {
+      const response = await fetch(`/api/game/${encodeURIComponent(initialState.gameId)}/accept`, {
+        method: 'POST',
+      });
+      const payload = (await response.json().catch(() => null)) as { acceptedAt?: unknown } | null;
+      if (!response.ok || typeof payload?.acceptedAt !== 'number') throw new Error('accept failed');
+      acceptedAt = payload.acceptedAt;
+    } catch {
+      invitationError = 'The invitation could not be accepted. Refresh and try again.';
+    } finally {
+      acceptingInvitation = false;
+    }
+  }
+
+  function refreshInvitation() {
+    refreshing = true;
+    invitationError = '';
+    window.location.reload();
+  }
 
   async function startNextGame() {
     startingNext = true;
@@ -86,7 +119,31 @@
     </div>
   {/if}
 
-  {#if !canScore}
+  {#if isTracked && acceptedAt === null}
+    <div class="mb-4 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+      {#if isOpponent}
+        <p>{initialState.participants?.[0].username} invited you to this frame.</p>
+        <button
+          class="mt-2 rounded bg-green-600 px-3 py-2 font-medium text-white hover:bg-green-700 disabled:opacity-60"
+          type="button"
+          onclick={acceptInvitation}
+          disabled={acceptingInvitation}
+          >{acceptingInvitation ? 'Accepting…' : 'Accept invitation'}</button
+        >
+      {:else if isCreator}
+        <p>Waiting for {initialState.participants?.[1].username} to accept. Scoring is locked.</p>
+        <button
+          class="mt-2 rounded border border-amber-500 px-3 py-1.5 hover:bg-amber-100 disabled:opacity-60"
+          type="button"
+          onclick={refreshInvitation}
+          disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh status'}</button
+        >
+      {:else}
+        <p>This game is waiting for the invited opponent to accept.</p>
+      {/if}
+      {#if invitationError}<p class="mt-2 text-red-700" role="alert">{invitationError}</p>{/if}
+    </div>
+  {:else if !canScore}
     <p class="mb-4 rounded border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
       {data.initialState?.creatorId
         ? 'This game is read-only. Only the game creator can record scores.'

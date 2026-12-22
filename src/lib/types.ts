@@ -29,6 +29,8 @@ export interface PersistedGame {
   participants?: [GameParticipant, GameParticipant];
   /** Optimistic concurrency token for an authoritative tracked game. */
   revision?: number;
+  /** Server-derived opponent consent time; null means gameplay remains locked. */
+  opponentAcceptedAt?: number | null;
 }
 
 export type PlayerNames = [string, string];

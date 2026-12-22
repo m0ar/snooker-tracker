@@ -22,6 +22,7 @@ interface TrackedGameRow {
   player_one_highest_break: number | null;
   player_two_highest_break: number | null;
   completed_at: number | null;
+  opponent_accepted_at: number | null;
 }
 
 interface CompletedGameResult {
@@ -109,6 +110,7 @@ function rowToGame(row: TrackedGameRow): PersistedGame {
       { userId: row.player_two_id, username: row.player_two_username },
     ],
     revision: row.revision,
+    opponentAcceptedAt: row.opponent_accepted_at,
   };
 }
 
@@ -122,7 +124,8 @@ export async function getTrackedGame(
               player_two_id, player_two_username, events_json, state_json, revision, status,
               player_one_score, player_two_score, winner_slot, winner_id,
               player_one_longest_pot_chain, player_two_longest_pot_chain,
-              player_one_highest_break, player_two_highest_break, completed_at
+              player_one_highest_break, player_two_highest_break, completed_at,
+              opponent_accepted_at
        FROM tracked_games WHERE game_id = ?`,
     )
     .bind(gameId)
@@ -220,7 +223,7 @@ export async function getCreationRetryAfter(
 
 export type TrackedUpdateResult =
   | { outcome: 'updated'; revision: number }
-  | { outcome: 'not-found' | 'forbidden' | 'conflict' };
+  | { outcome: 'not-found' | 'forbidden' | 'pending-acceptance' | 'conflict' };
 
 export async function updateTrackedGame(
   database: D1Database,
@@ -253,7 +256,8 @@ export async function updateTrackedGame(
                CASE WHEN status = 'completed' THEN completed_at ELSE ? END
              ELSE NULL
            END
-       WHERE game_id = ? AND creator_id = ? AND revision = ?`,
+       WHERE game_id = ? AND creator_id = ? AND revision = ?
+         AND opponent_accepted_at IS NOT NULL`,
     )
     .bind(
       JSON.stringify(input.events),
@@ -281,10 +285,87 @@ export async function updateTrackedGame(
   }
 
   const current = await primary(database)
-    .prepare('SELECT creator_id, revision FROM tracked_games WHERE game_id = ?')
+    .prepare(
+      'SELECT creator_id, revision, opponent_accepted_at FROM tracked_games WHERE game_id = ?',
+    )
     .bind(input.gameId)
-    .first<{ creator_id: string; revision: number }>();
+    .first<{ creator_id: string; revision: number; opponent_accepted_at: number | null }>();
   if (!current) return { outcome: 'not-found' };
   if (current.creator_id !== input.creatorId) return { outcome: 'forbidden' };
+  if (current.opponent_accepted_at === null) return { outcome: 'pending-acceptance' };
   return { outcome: 'conflict' };
+}
+
+export interface PendingGameInvitation {
+  gameId: string;
+  creator: { id: string; username: string };
+  createdAt: number;
+}
+
+export async function listPendingGameInvitations(
+  database: D1Database,
+  opponentId: string,
+  limit = 20,
+): Promise<PendingGameInvitation[]> {
+  const result = await primary(database)
+    .prepare(
+      `SELECT game_id, creator_id, player_one_username, player_two_username, created_at
+       FROM tracked_games INDEXED BY tracked_games_pending_opponent_idx
+       WHERE player_two_id = ? AND creator_id <> player_two_id
+         AND opponent_accepted_at IS NULL
+       ORDER BY created_at DESC, game_id DESC
+       LIMIT ?`,
+    )
+    .bind(opponentId, limit)
+    .all<{
+      game_id: string;
+      creator_id: string;
+      player_one_username: string;
+      player_two_username: string;
+      created_at: number;
+    }>();
+  return (result.results ?? []).map((row) => ({
+    gameId: row.game_id,
+    creator: {
+      id: row.creator_id,
+      username: row.creator_id === opponentId ? row.player_two_username : row.player_one_username,
+    },
+    createdAt: row.created_at,
+  }));
+}
+
+export type AcceptGameResult =
+  | { outcome: 'accepted'; acceptedAt: number }
+  | { outcome: 'not-found' | 'forbidden' };
+
+export async function acceptGameInvitation(
+  database: D1Database,
+  gameId: string,
+  opponentId: string,
+  now: number,
+): Promise<AcceptGameResult> {
+  const result = await database
+    .prepare(
+      `UPDATE tracked_games SET opponent_accepted_at = ?
+       WHERE game_id = ? AND player_two_id = ? AND creator_id <> ?
+         AND opponent_accepted_at IS NULL`,
+    )
+    .bind(now, gameId, opponentId, opponentId)
+    .run();
+  if ((result.meta.changes ?? 0) === 1) return { outcome: 'accepted', acceptedAt: now };
+
+  const current = await primary(database)
+    .prepare(
+      'SELECT creator_id, player_two_id, opponent_accepted_at FROM tracked_games WHERE game_id = ?',
+    )
+    .bind(gameId)
+    .first<{ creator_id: string; player_two_id: string; opponent_accepted_at: number | null }>();
+  if (!current) return { outcome: 'not-found' };
+  if (current.player_two_id !== opponentId || current.creator_id === opponentId) {
+    return { outcome: 'forbidden' };
+  }
+  if (typeof current.opponent_accepted_at === 'number') {
+    return { outcome: 'accepted', acceptedAt: current.opponent_accepted_at };
+  }
+  throw new Error('Game invitation acceptance did not converge');
 }

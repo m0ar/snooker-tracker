@@ -3,10 +3,12 @@ import type { Cookies, RequestEvent } from '@sveltejs/kit';
 import { readFile } from 'node:fs/promises';
 import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { handle } from '../../../hooks.server';
+import { _applyBrowserSecurityHeaders, handle } from '../../../hooks.server';
 import { POST as saveGame } from '../../../routes/api/game/[id]/+server';
 import { GET as getGame } from '../../../routes/api/game/[id]/+server';
 import { POST as createTrackedGame } from '../../../routes/api/game/+server';
+import { POST as acceptTrackedGame } from '../../../routes/api/game/[id]/accept/+server';
+import { GET as listGameInvitations } from '../../../routes/api/game/invitations/+server';
 import { GET as searchUsers } from '../../../routes/api/users/search/+server';
 import { GET as getStatistics } from '../../../routes/api/statistics/+server';
 import { load as loadLayout } from '../../../routes/+layout.server';
@@ -18,6 +20,7 @@ import { _createLoginHandler, POST as login } from '../../../routes/api/auth/log
 import { POST as logout } from '../../../routes/api/auth/logout/+server';
 import { POST as register } from '../../../routes/api/auth/register/+server';
 import { hashIdentifier, hashPassword, hashSessionToken } from './crypto';
+import { replaceSession } from './data';
 import {
   AUTH_RATE_LIMIT_WINDOW_SECONDS,
   consumeRateLimit,
@@ -41,6 +44,11 @@ import {
   LEGACY_READ_LIMIT,
   USER_SEARCH_LIMIT,
 } from '../security/api-rate-limit';
+import {
+  consumeCreationRequestLimit,
+  CREATION_REQUEST_LIMIT,
+  CREATION_REQUEST_WINDOW_SECONDS,
+} from '../security/creation-request-limit';
 
 const D1_BRIDGE_WORKER = `
 export default {
@@ -326,6 +334,7 @@ function authEvent(
     options.database === undefined ? database.asDatabase() : options.database;
   return {
     request: authRequest(path, body, options.headers),
+    url: new URL(`${origin}${path}`),
     cookies: cookies.asCookies(),
     platform: selectedDatabase
       ? {
@@ -378,6 +387,7 @@ async function addCompletedStatisticsGame(input: {
   winnerSlot: 0 | 1;
   potChains: [number, number];
   highestBreaks: [number, number];
+  acceptedAt?: number | null;
 }): Promise<void> {
   await database
     .prepare(
@@ -388,9 +398,9 @@ async function addCompletedStatisticsGame(input: {
         player_one_score, player_two_score, winner_slot, winner_id,
         player_one_longest_pot_chain, player_two_longest_pot_chain,
         player_one_highest_break, player_two_highest_break, completed_at,
-        creation_key, creation_ip_hash, creation_account_hash
+        creation_key, creation_ip_hash, creation_account_hash, opponent_accepted_at
       ) VALUES (?, ?, ?, 'PlayerOne', ?, 'PlayerTwo', '[]', ?, 1, 'completed', 1, 2,
-        ?, ?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?)`,
+        ?, ?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?, ?)`,
     )
     .bind(
       input.gameId,
@@ -413,6 +423,7 @@ async function addCompletedStatisticsGame(input: {
       crypto.randomUUID(),
       'a'.repeat(64),
       'b'.repeat(64),
+      input.acceptedAt === undefined ? 2 : input.acceptedAt,
     )
     .run();
 }
@@ -444,6 +455,29 @@ async function addActiveStatisticsGame(
     .run();
 }
 
+function acceptanceEvent(
+  gameId: string,
+  userId = 'opponent-id',
+  requestOrigin = origin,
+): RequestEvent {
+  return {
+    request: new Request(`${origin}/api/game/${gameId}/accept`, {
+      method: 'POST',
+      headers: { origin: requestOrigin },
+    }),
+    params: { id: gameId },
+    locals: { user: { id: userId, username: 'Opponent' } },
+    platform: { env: { HISTORY_DB: database.asDatabase() } },
+  } as unknown as RequestEvent;
+}
+
+async function acceptGameForTests(gameId: string, userId = 'opponent-id'): Promise<number> {
+  const response = (await acceptTrackedGame(acceptanceEvent(gameId, userId))) as Response;
+  expect(response.status).toBe(200);
+  const payload = (await response.json()) as { acceptedAt: number };
+  return payload.acceptedAt;
+}
+
 async function createGameForTests(): Promise<{
   gameId: string;
   game: {
@@ -452,6 +486,7 @@ async function createGameForTests(): Promise<{
     participants: [{ userId: string; username: string }, { userId: string; username: string }];
     events: import('$lib/types').GameEvent[];
     revision: number;
+    opponentAcceptedAt: number;
   };
 }> {
   await addUser('Creator', 'creator-id');
@@ -464,6 +499,7 @@ async function createGameForTests(): Promise<{
   } as unknown as RequestEvent)) as Response;
   expect(created.status).toBe(201);
   const { gameId } = (await created.json()) as { gameId: string };
+  const opponentAcceptedAt = await acceptGameForTests(gameId);
   return {
     gameId,
     game: {
@@ -475,6 +511,7 @@ async function createGameForTests(): Promise<{
       ],
       events: [],
       revision: 0,
+      opponentAcceptedAt,
     },
   };
 }
@@ -567,6 +604,7 @@ beforeAll(async () => {
     '../../../../migrations/0005_creation_security.sql',
     '../../../../migrations/0006_atomic_security_guards.sql',
     '../../../../migrations/0007_required_creation_keys.sql',
+    '../../../../migrations/0008_opponent_consent_and_hygiene.sql',
   ]) {
     await applyMigration(database, migration);
   }
@@ -587,7 +625,9 @@ beforeEach(async () => {
      DELETE FROM auth_rate_limits;
      DELETE FROM api_rate_limits;
      DELETE FROM api_rate_limit_attempts;
-     DELETE FROM tracked_game_creation_limits;`,
+     DELETE FROM tracked_game_creation_limits;
+     DELETE FROM tracked_game_request_limits;
+     DELETE FROM tracked_game_request_attempts;`,
   );
 });
 
@@ -873,6 +913,124 @@ describe('real D1 authenticated read throttles', () => {
   });
 });
 
+describe('real D1 tracked-creation attempt throttles', () => {
+  it('atomically charges both dimensions to the exact threshold without attempt residue', async () => {
+    const now = 95_000;
+    const results = await Promise.all(
+      Array.from({ length: CREATION_REQUEST_LIMIT + 8 }, () =>
+        consumeCreationRequestLimit(database.asDatabase(), 'creator-id', '198.51.100.140', now),
+      ),
+    );
+    expect(results.filter(({ allowed }) => allowed)).toHaveLength(CREATION_REQUEST_LIMIT);
+    expect(results.filter(({ allowed }) => !allowed)).toHaveLength(8);
+    expect(
+      await database
+        .prepare(
+          `SELECT scope, attempts, expires_at FROM tracked_game_request_limits ORDER BY scope`,
+        )
+        .all(),
+    ).toMatchObject({
+      results: [
+        {
+          scope: 'account',
+          attempts: CREATION_REQUEST_LIMIT,
+          expires_at: now + CREATION_REQUEST_WINDOW_SECONDS,
+        },
+        {
+          scope: 'ip',
+          attempts: CREATION_REQUEST_LIMIT,
+          expires_at: now + CREATION_REQUEST_WINDOW_SECONDS,
+        },
+      ],
+    });
+    expect(
+      await database.prepare('SELECT COUNT(*) AS count FROM tracked_game_request_attempts').first(),
+    ).toEqual({ count: 0 });
+  });
+
+  it('rejects rotating dimensions atomically and reports the later exhausted expiry', async () => {
+    const now = 96_000;
+    for (let attempt = 0; attempt < CREATION_REQUEST_LIMIT; attempt += 1) {
+      await consumeCreationRequestLimit(
+        database.asDatabase(),
+        'saturated-account',
+        '198.51.100.150',
+        now,
+      );
+    }
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      expect(
+        await consumeCreationRequestLimit(
+          database.asDatabase(),
+          'saturated-account',
+          `198.51.100.${150 + attempt}`,
+          now,
+        ),
+      ).toMatchObject({ allowed: false });
+    }
+    expect(
+      await database
+        .prepare(`SELECT COUNT(*) AS count FROM tracked_game_request_limits WHERE scope = 'ip'`)
+        .first(),
+    ).toEqual({ count: 1 });
+
+    await database.exec('DELETE FROM tracked_game_request_limits;');
+    for (let attempt = 0; attempt < CREATION_REQUEST_LIMIT; attempt += 1) {
+      await consumeCreationRequestLimit(
+        database.asDatabase(),
+        'seed-account',
+        '198.51.100.160',
+        now,
+      );
+    }
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      expect(
+        await consumeCreationRequestLimit(
+          database.asDatabase(),
+          `rotating-account-${attempt}`,
+          '198.51.100.160',
+          now,
+        ),
+      ).toMatchObject({ allowed: false });
+    }
+    expect(
+      await database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM tracked_game_request_limits WHERE scope = 'account'`,
+        )
+        .first(),
+    ).toEqual({ count: 1 });
+
+    await database.exec('DELETE FROM tracked_game_request_limits;');
+    const accountHash = await hashIdentifier('tracked-game-request:account:saturated-account');
+    const ipHash = await hashIdentifier('tracked-game-request:ip:198.51.100.160');
+    for (const [scope, keyHash, expiresAt] of [
+      ['account', accountHash, now + 200],
+      ['ip', ipHash, now + 500],
+    ] as const) {
+      await database
+        .prepare(
+          `INSERT INTO tracked_game_request_limits
+             (scope, key_hash, attempts, window_started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .bind(scope, keyHash, CREATION_REQUEST_LIMIT, now - 400, expiresAt)
+        .run();
+    }
+    expect(
+      await consumeCreationRequestLimit(
+        database.asDatabase(),
+        'saturated-account',
+        '198.51.100.160',
+        now,
+      ),
+    ).toEqual({ allowed: false, retryAfterSeconds: 500 });
+    expect(
+      await database.prepare('SELECT COUNT(*) AS count FROM tracked_game_request_attempts').first(),
+    ).toEqual({ count: 0 });
+  });
+});
+
 describe('authentication endpoints on real D1', () => {
   it('fails closed without D1, a trusted address, or an available database', async () => {
     for (const handler of [register, login]) {
@@ -986,6 +1144,84 @@ describe('authentication endpoints on real D1', () => {
       .prepare('SELECT COUNT(*) AS count FROM sessions')
       .first<{ count: number }>();
     expect(sessions?.count).toBe(0);
+  });
+
+  it('caps sessions at ten while preserving the new current session and newest ordering', async () => {
+    await addUser();
+    const records = [];
+    for (let index = 0; index < 10; index += 1) {
+      const session = await prepareSession('user-1', 10_000 + index);
+      records.push(session);
+      await database
+        .prepare(
+          'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+        )
+        .bind(
+          session.record.tokenHash,
+          session.record.userId,
+          session.record.createdAt,
+          session.record.expiresAt,
+        )
+        .run();
+    }
+    const replacement = await prepareSession('user-1', 20_000);
+    await replaceSession(database.asDatabase(), replacement.record, null);
+
+    const rows = await database
+      .prepare(
+        'SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC, token_hash DESC',
+      )
+      .bind('user-1')
+      .all<{ token_hash: string }>();
+    expect(rows.results).toHaveLength(10);
+    expect(rows.results.map(({ token_hash }) => token_hash)).toContain(
+      replacement.record.tokenHash,
+    );
+    expect(rows.results.map(({ token_hash }) => token_hash)).not.toContain(
+      records[0].record.tokenHash,
+    );
+  });
+
+  it('keeps the cap under concurrent-ish inserts and bounds global expired cleanup to 100', async () => {
+    await addUser();
+    const now = 30_000;
+    await database
+      .prepare(
+        `INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .bind('0'.repeat(64), 'user-1', 0, now - 1)
+      .run();
+    for (let index = 1; index < 111; index += 1) {
+      await addUser(`User${String(index).padStart(3, '0')}`, `expired-user-${index}`);
+      await database
+        .prepare(
+          `INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .bind(index.toString(16).padStart(64, '0'), `expired-user-${index}`, index, now - 1)
+        .run();
+    }
+
+    const first = await prepareSession('user-1', now);
+    await replaceSession(database.asDatabase(), first.record, null);
+    expect(
+      await database
+        .prepare('SELECT COUNT(*) AS count FROM sessions WHERE expires_at <= ?')
+        .bind(now)
+        .first(),
+    ).toEqual({ count: 11 });
+
+    for (let index = 1; index < 14; index += 1) {
+      const session = await prepareSession('user-1', now + index);
+      await replaceSession(database.asDatabase(), session.record, null);
+    }
+    expect(
+      await database
+        .prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ? AND expires_at > ?')
+        .bind('user-1', now)
+        .first(),
+    ).toEqual({ count: 10 });
   });
 
   it('clears a presented logout token and reports unavailable revocation without D1', async () => {
@@ -1349,6 +1585,77 @@ describe('session hooks and anonymous compatibility', () => {
     ).not.toBeNull();
   });
 
+  it('adds browser policy headers to normal, authenticated, and thrown-error responses', async () => {
+    const expected = {
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+      'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    };
+    const assertPolicy = (response: Response) => {
+      for (const [name, value] of Object.entries(expected)) {
+        expect(response.headers.get(name)).toBe(value);
+      }
+      const csp = response.headers.get('content-security-policy');
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("base-uri 'self'");
+      expect(csp).toContain("form-action 'self'");
+      expect(csp).toContain('https://challenges.cloudflare.com');
+      expect(response.headers.get('strict-transport-security')).toBeNull();
+    };
+
+    const anonymous = await handle({
+      event: authEvent('/game', '{}'),
+      resolve: async () => new Response('normal'),
+    });
+    assertPolicy(anonymous);
+
+    await addUser();
+    const session = await prepareSession('user-1');
+    await database
+      .prepare(
+        'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(
+        session.record.tokenHash,
+        session.record.userId,
+        session.record.createdAt,
+        session.record.expiresAt,
+      )
+      .run();
+    const cookies = new TestCookies();
+    cookies.values.set(DEVELOPMENT_SESSION_COOKIE_NAME, session.token);
+    const authenticated = await handle({
+      event: authEvent('/game', '{}', { cookies }),
+      resolve: async (event) => {
+        expect(event.locals.user?.id).toBe('user-1');
+        return new Response('authenticated');
+      },
+    });
+    assertPolicy(authenticated);
+
+    const failed = await handle({
+      event: authEvent('/failure', '{}'),
+      resolve: async () => {
+        throw new Error('sensitive failure');
+      },
+    });
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).toBe('Internal Server Error');
+    assertPolicy(failed);
+
+    const productionHttps = _applyBrowserSecurityHeaders(new Response('secure'), true);
+    expect(productionHttps.headers.get('strict-transport-security')).toBe(
+      'max-age=31536000; includeSubDomains',
+    );
+    const productionHttp = _applyBrowserSecurityHeaders(
+      new Response('insecure', {
+        headers: { 'strict-transport-security': 'max-age=999999' },
+      }),
+      false,
+    );
+    expect(productionHttp.headers.get('strict-transport-security')).toBeNull();
+  });
+
   it('requires authentication for legacy reads and permanently rejects legacy writes', async () => {
     await addUser('LegacyReader', 'legacy-reader');
     const game = { gameId: 'friendly-game', events: [] };
@@ -1501,7 +1808,128 @@ describe('safe user discovery and tracked games', () => {
         { userId: 'opponent-id', username: 'Opponent' },
       ],
       revision: 0,
+      opponentAcceptedAt: null,
     });
+  });
+
+  it('keeps invitations private and pending until only player two atomically accepts', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    await addUser('ThirdPlayer', 'third-id');
+    const created = (await createTrackedGame({
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.80',
+    } as unknown as RequestEvent)) as Response;
+    const { gameId } = (await created.json()) as { gameId: string };
+
+    const listFor = (userId: string | null) =>
+      listGameInvitations({
+        locals: {
+          user: userId
+            ? { id: userId, username: userId === 'opponent-id' ? 'Opponent' : 'Any' }
+            : null,
+        },
+        platform: { env: { HISTORY_DB: database.asDatabase() } },
+        getClientAddress: () => '203.0.113.180',
+      } as unknown as RequestEvent) as Promise<Response>;
+    expect((await listFor(null)).status).toBe(401);
+    expect(await (await listFor('creator-id')).json()).toEqual({ invitations: [] });
+    expect(await (await listFor('third-id')).json()).toEqual({ invitations: [] });
+    expect(await (await listFor('opponent-id')).json()).toEqual({
+      invitations: [
+        {
+          gameId,
+          creator: { id: 'creator-id', username: 'Creator' },
+          createdAt: expect.any(Number),
+        },
+      ],
+    });
+
+    expect(
+      ((await acceptTrackedGame(acceptanceEvent(gameId, 'creator-id'))) as Response).status,
+    ).toBe(403);
+    expect(
+      ((await acceptTrackedGame(acceptanceEvent(gameId, 'third-id'))) as Response).status,
+    ).toBe(403);
+    expect(
+      (
+        (await acceptTrackedGame(
+          acceptanceEvent(gameId, 'opponent-id', 'https://attacker.example'),
+        )) as Response
+      ).status,
+    ).toBe(403);
+
+    const accepted = (await Promise.all([
+      acceptTrackedGame(acceptanceEvent(gameId)),
+      acceptTrackedGame(acceptanceEvent(gameId)),
+      acceptTrackedGame(acceptanceEvent(gameId)),
+    ])) as Response[];
+    expect(accepted.map(({ status }) => status)).toEqual([200, 200, 200]);
+    const acceptedAt = await Promise.all(
+      accepted.map(
+        async (response) => ((await response.json()) as { acceptedAt: number }).acceptedAt,
+      ),
+    );
+    expect(new Set(acceptedAt).size).toBe(1);
+    expect(await (await listFor('opponent-id')).json()).toEqual({ invitations: [] });
+    expect(
+      await database
+        .prepare('SELECT opponent_accepted_at FROM tracked_games WHERE game_id = ?')
+        .bind(gameId)
+        .first(),
+    ).toEqual({ opponent_accepted_at: acceptedAt[0] });
+  });
+
+  it('denies every pre-consent score and permits creator scoring only after acceptance', async () => {
+    await addUser('Creator', 'creator-id');
+    await addUser('Opponent', 'opponent-id');
+    const created = (await createTrackedGame({
+      request: authRequest('/api/game', trackedCreationBody('opponent-id')),
+      locals: { user: { id: 'creator-id', username: 'Creator' } },
+      platform: { env: { HISTORY_DB: database.asDatabase() } },
+      getClientAddress: () => '203.0.113.80',
+    } as unknown as RequestEvent)) as Response;
+    const { gameId } = (await created.json()) as { gameId: string };
+    const pending = await getTrackedGame(database.asDatabase(), gameId);
+    if (!pending) throw new Error('Expected pending game');
+    const attempted = {
+      ...pending,
+      events: [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
+    };
+
+    const denied = (await Promise.all(
+      Array.from({ length: 4 }, () => saveGame(saveEventFor(gameId, attempted))),
+    )) as Response[];
+    expect(denied.map(({ status }) => status)).toEqual([409, 409, 409, 409]);
+    expect(await denied[0].json()).toMatchObject({ code: 'opponent_acceptance_required' });
+    expect(await storedResult(gameId)).toMatchObject({ revision: 0, events_json: '[]' });
+
+    const acceptedAt = await acceptGameForTests(gameId);
+    const accepted = await getTrackedGame(database.asDatabase(), gameId);
+    if (!accepted) throw new Error('Expected accepted game');
+    expect(accepted.opponentAcceptedAt).toBe(acceptedAt);
+    const saved = (await saveGame(
+      saveEventFor(gameId, { ...accepted, events: attempted.events }),
+    )) as Response;
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ success: true, revision: 1 });
+
+    await expect(
+      database
+        .prepare(
+          'UPDATE tracked_games SET opponent_accepted_at = opponent_accepted_at + 1 WHERE game_id = ?',
+        )
+        .bind(gameId)
+        .run(),
+    ).rejects.toThrow('opponent_acceptance_immutable');
+    await expect(
+      database
+        .prepare("UPDATE tracked_games SET player_two_username = 'Changed' WHERE game_id = ?")
+        .bind(gameId)
+        .run(),
+    ).rejects.toThrow('tracked_game_identity_immutable');
   });
 
   it('makes sequential and concurrent creation retries authoritative and conflict-safe', async () => {
@@ -1545,7 +1973,15 @@ describe('safe user discovery and tracked games', () => {
       { scope: 'account', attempts: 1 },
       { scope: 'ip', attempts: 1 },
     ]);
+    const requestCharges = await database
+      .prepare(`SELECT scope, attempts FROM tracked_game_request_limits ORDER BY scope`)
+      .all<{ scope: string; attempts: number }>();
+    expect(requestCharges.results).toEqual([
+      { scope: 'account', attempts: 4 },
+      { scope: 'ip', attempts: 4 },
+    ]);
 
+    await acceptGameForTests(firstPayload.gameId);
     const game = await getTrackedGame(database.asDatabase(), firstPayload.gameId);
     if (!game) throw new Error('Expected idempotent tracked game');
     const terminal = eventsAtFinalBlack(20);
@@ -1592,7 +2028,16 @@ describe('safe user discovery and tracked games', () => {
       games.push((await response.json()) as { gameId: string });
     }
     expect(((await createTrackedGame(makeEvent(6))) as Response).status).toBe(409);
+    expect(
+      await database
+        .prepare(
+          `SELECT attempts FROM tracked_game_request_limits
+           WHERE scope = 'account'`,
+        )
+        .first(),
+    ).toEqual({ attempts: 6 });
 
+    await acceptGameForTests(games[0].gameId);
     const loaded = await getTrackedGame(database.asDatabase(), games[0].gameId);
     if (!loaded) throw new Error('Expected tracked game');
     const terminal = eventsAtFinalBlack(20);
@@ -1637,6 +2082,7 @@ describe('safe user discovery and tracked games', () => {
       const response = (await createTrackedGame(makeEvent(index))) as Response;
       games.push((await response.json()) as { gameId: string });
     }
+    await acceptGameForTests(games[0].gameId);
     const loaded = await getTrackedGame(database.asDatabase(), games[0].gameId);
     if (!loaded) throw new Error('Expected tracked game');
     const terminal = eventsAtFinalBlack(20);
@@ -1748,6 +2194,40 @@ describe('safe user discovery and tracked games', () => {
           )
           .first(),
       ).toEqual({ creation_key: null, status: 'active', revision: 1 });
+
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0008_opponent_consent_and_hygiene.sql',
+      );
+      expect(
+        await migrationDatabase
+          .prepare(
+            `SELECT creation_key, status, revision, opponent_accepted_at
+             FROM tracked_games WHERE game_id = 'historical-null-key'`,
+          )
+          .first(),
+      ).toEqual({
+        creation_key: null,
+        status: 'active',
+        revision: 1,
+        opponent_accepted_at: null,
+      });
+      await expect(
+        migrationDatabase
+          .prepare(
+            `UPDATE tracked_games SET events_json = '[]', revision = 2
+             WHERE game_id = 'historical-null-key'`,
+          )
+          .run(),
+      ).rejects.toThrow('opponent_acceptance_required');
+      await expect(
+        migrationDatabase
+          .prepare(
+            `UPDATE tracked_games SET opponent_accepted_at = 999
+             WHERE game_id = 'historical-null-key'`,
+          )
+          .run(),
+      ).rejects.toThrow('CHECK constraint failed');
     } finally {
       await migrationMiniflare.dispose();
     }
@@ -1794,7 +2274,7 @@ describe('safe user discovery and tracked games', () => {
           .prepare(`UPDATE tracked_games SET creation_key = ? WHERE game_id = 'valid-key'`)
           .bind(replacement)
           .run(),
-      ).rejects.toThrow('invalid_creation_key');
+      ).rejects.toThrow('tracked_game_identity_immutable');
     }
     expect(
       await database
@@ -1964,6 +2444,7 @@ describe('safe user discovery and tracked games', () => {
     _putRawLocalGame('occupied-malformed', '{not-json');
     _putRawLocalGame('occupied-null', 'null');
     vi.spyOn(crypto, 'randomUUID')
+      .mockReturnValueOnce('00000000-0000-4000-8000-000000000099')
       .mockReturnValueOnce(
         'occupied-malformed' as `${string}-${string}-${string}-${string}-${string}`,
       )
@@ -2412,6 +2893,7 @@ describe('safe user discovery and tracked games', () => {
       getClientAddress: () => '203.0.113.80',
     } as unknown as RequestEvent)) as Response;
     const { gameId } = (await created.json()) as { gameId: string };
+    const opponentAcceptedAt = await acceptGameForTests(gameId);
     const game = {
       gameId,
       creatorId: 'creator-id',
@@ -2421,6 +2903,7 @@ describe('safe user discovery and tracked games', () => {
       ],
       events: [{ type: 'MISS', player: 0, timestamp: 1, sequenceNumber: 0 }],
       revision: 0,
+      opponentAcceptedAt,
     };
     const updateEvent = (userId: string, body: unknown) =>
       ({
@@ -2612,6 +3095,44 @@ describe('real D1 player statistics', () => {
     });
   });
 
+  it('counts accepted completions and excludes otherwise valid unaccepted history', async () => {
+    await addUser('Alice', 'alice-id');
+    await addUser('Bob', 'bob-id');
+    await addCompletedStatisticsGame({
+      gameId: 'old-unaccepted-completion',
+      playerOneId: 'alice-id',
+      playerTwoId: 'bob-id',
+      scores: [80, 20],
+      winnerSlot: 0,
+      potChains: [8, 2],
+      highestBreaks: [50, 10],
+      acceptedAt: null,
+    });
+    await addCompletedStatisticsGame({
+      gameId: 'accepted-completion',
+      playerOneId: 'alice-id',
+      playerTwoId: 'bob-id',
+      scores: [30, 60],
+      winnerSlot: 1,
+      potChains: [3, 6],
+      highestBreaks: [20, 40],
+      acceptedAt: 2,
+    });
+
+    const alice = await getCareerStatistics(database.asDatabase(), {
+      id: 'alice-id',
+      username: 'Alice',
+    });
+    expect(alice.metrics).toEqual({
+      gamesPlayed: 1,
+      wins: 0,
+      losses: 1,
+      cumulativeScore: 30,
+      longestPotChain: 3,
+      highestBreak: 20,
+    });
+  });
+
   it('uses the participant-leading history index in each career appearance branch', async () => {
     await addUser('Alice', 'alice-id');
     let careerQuery = '';
@@ -2697,14 +3218,14 @@ describe('real D1 player statistics', () => {
           player_one_score, player_two_score, winner_slot, winner_id,
           player_one_longest_pot_chain, player_two_longest_pot_chain,
           player_one_highest_break, player_two_highest_break, completed_at,
-          creation_key, creation_ip_hash, creation_account_hash
+          creation_key, creation_ip_hash, creation_account_hash, opponent_accepted_at
         ) VALUES (
           'inconsistent', 'alice-id', 'alice-id', 'Alice', 'bob-id', 'Bob', '[]',
           '{"isOver":true,"winner":0,"scores":[999,1]}', 1, 'completed', 1, 2,
           10, 1, 0, 'alice-id', 1, 1, 10, 1, 2,
           '00000000-0000-4000-8000-000000000099',
           'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-          'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+          'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 2
         )
       `),
       database.prepare('PRAGMA ignore_check_constraints = OFF'),

@@ -9,6 +9,7 @@ import {
   trackedGameExists,
 } from '$lib/server/game/data';
 import { GameStorageUnavailableError, storedGameExists } from '$lib/server/game/storage';
+import { consumeCreationRequestLimit } from '$lib/server/security/creation-request-limit';
 import { json, type RequestHandler } from '@sveltejs/kit';
 
 const headers = { 'cache-control': 'no-store' };
@@ -42,8 +43,8 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
   }
   const opponentId = body.value.opponentId;
   const creationKey = body.value.idempotencyKey;
-  if (opponentId.length < 1 || opponentId.length > 128 || opponentId === locals.user.id) {
-    return json({ error: 'Select a different registered opponent' }, { status: 400, headers });
+  if (opponentId.length < 1 || opponentId.length > 128) {
+    return json({ error: 'Select a valid registered opponent' }, { status: 400, headers });
   }
 
   const trustedAddress = getTrustedClientAddress(getClientAddress);
@@ -56,6 +57,26 @@ export const POST: RequestHandler = async ({ request, locals, platform, getClien
   }
 
   try {
+    // This higher practical gate charges every syntactically bounded authenticated attempt before
+    // idempotency, opponent, ID/KV, active-cap, or successful-creation quota work.
+    const requestLimit = await consumeCreationRequestLimit(
+      database,
+      locals.user.id,
+      trustedAddress,
+    );
+    if (!requestLimit.allowed) {
+      return json(
+        { error: 'Tracked game creation request limit exceeded' },
+        {
+          status: 429,
+          headers: { ...headers, 'retry-after': String(requestLimit.retryAfterSeconds) },
+        },
+      );
+    }
+    if (opponentId === locals.user.id) {
+      return json({ error: 'Select a different registered opponent' }, { status: 400, headers });
+    }
+
     const existing = await getTrackedGameByCreationKey(database, locals.user.id, creationKey);
     if (existing) {
       if (existing.opponentId !== opponentId) {

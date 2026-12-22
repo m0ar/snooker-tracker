@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import AuthPanel from './AuthPanel.svelte';
+  import PendingInvitations from './PendingInvitations.svelte';
   import TrackedGameSetup from './TrackedGameSetup.svelte';
 
   const { data } = $props();
@@ -59,6 +60,7 @@
 
   {#if data.user}
     <TrackedGameSetup />
+    <div class="md:col-span-2"><PendingInvitations /></div>
   {:else}
     <AuthPanel />
   {/if}

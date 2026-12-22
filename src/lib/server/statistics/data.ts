@@ -14,6 +14,8 @@ interface MetricsRow {
 
 const eligibleCompletedGame = `
   game.status = 'completed'
+  AND typeof(game.opponent_accepted_at) = 'integer'
+  AND game.opponent_accepted_at >= 0
   AND game.player_one_id <> game.player_two_id
   AND (game.creator_id = game.player_one_id OR game.creator_id = game.player_two_id)
   AND typeof(game.player_one_score) = 'integer' AND game.player_one_score >= 0

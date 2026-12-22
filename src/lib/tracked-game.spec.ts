@@ -44,6 +44,7 @@ const trackedGame: PersistedGame = {
     { userId: 'opponent-id', username: 'Bob' },
   ],
   revision: 0,
+  opponentAcceptedAt: 1,
 };
 
 describe('named tracked game client behavior', () => {

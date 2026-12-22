@@ -48,6 +48,20 @@ function insertUserStatement(
     );
 }
 
+function expiredSessionCleanupStatement(
+  database: D1Database,
+  nowSeconds: number,
+): D1PreparedStatement {
+  return database
+    .prepare(
+      `DELETE FROM sessions WHERE token_hash IN (
+         SELECT token_hash FROM sessions WHERE expires_at <= ?
+         ORDER BY expires_at, token_hash LIMIT 100
+       )`,
+    )
+    .bind(nowSeconds);
+}
+
 function insertSessionStatement(
   database: D1Database,
   session: NewSessionRecord,
@@ -125,7 +139,10 @@ export async function createUserWithSession(
   session: NewSessionRecord,
   previousTokenHash: string | null,
 ): Promise<void> {
-  const statements = [insertUserStatement(database, user, password)];
+  const statements = [
+    expiredSessionCleanupStatement(database, session.createdAt),
+    insertUserStatement(database, user, password),
+  ];
   if (previousTokenHash) {
     statements.push(
       database.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(previousTokenHash),
@@ -140,7 +157,9 @@ export async function replaceSession(
   session: NewSessionRecord,
   previousTokenHash: string | null,
 ): Promise<void> {
-  const statements: D1PreparedStatement[] = [];
+  const statements: D1PreparedStatement[] = [
+    expiredSessionCleanupStatement(database, session.createdAt),
+  ];
   if (previousTokenHash) {
     statements.push(
       database.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(previousTokenHash),

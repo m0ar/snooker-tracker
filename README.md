@@ -57,8 +57,10 @@ verification without clearing the account throttle first. Cloudflare Siteverify 
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Siteverify responses must also be bound to the exact `login` action;
 missing or different actions fail closed. Only a successful password verification clears the
-account counter. Apply all migrations through `0007_required_creation_keys.sql` before deploying
-these handlers.
+account counter. Apply all migrations through `0008_opponent_consent_and_hygiene.sql` before
+deploying these handlers. Successful register/login batches perform globally bounded cleanup of at
+most 100 expired sessions and retain at most 10 sessions per user. Login rotates a presented token,
+then deterministically retains the new current session and newest remaining sessions.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
@@ -119,9 +121,15 @@ opponent conflicts. Concurrent duplicates converge through the unique index and 
 counter charge. Keys are never returned in game DTOs. Tracked IDs remain server-generated UUIDs and
 are checked against D1 and KV before insertion.
 
-Successful new tracked rows are limited to 10 per creator account and 30 per trusted client address
-per 15-minute fixed window; identifiers are SHA-256 hashes and raw addresses are never stored. A
-creator may have at most five active tracked games. Completed frames free that active capacity, but
+Migration `0008_opponent_consent_and_hygiene.sql` adds consent, session hygiene, and a pre-work
+creation-attempt gate. Every syntactically valid authenticated creation request is atomically charged
+before opponent lookup, ID allocation, active-cap handling, or idempotency resolution: 60 attempts
+per account and trusted address in a 15-minute fixed window. Duplicate and capped requests still
+consume attempts. New allocations remain separately limited to 10 per creator account and 30 per
+trusted client address per 15-minute fixed window; identifiers are SHA-256 hashes and raw addresses
+are never stored. Both paired gates check exhausted dimensions before inserting rotating counterpart
+rows, leave no temporary attempt residue, and return the maximum applicable `Retry-After` with
+`Cache-Control: no-store`. A creator may have at most five active tracked games. Completed frames free that active capacity, but
 migration `0006_atomic_security_guards.sql` reacquires it with a durable serialized trigger before an
 undo may reactivate a completed row. Creation and reactivation therefore cannot race above five.
 Account/address rate exhaustion returns `429` with `Retry-After` for the latest-expiring exhausted
@@ -131,6 +139,15 @@ tracked row and on any explicit key update. Historical null keys remain compatib
 triggers are not retroactive and gameplay updates do not write `creation_key`. Missing trusted
 addresses fail closed. These D1 controls cover custom and `pages.dev` hostnames independently of
 optional WAF rules.
+
+New and historical tracked rows start with nullable opponent acceptance and therefore remain pending
+until the selected `player_two` explicitly accepts. The authenticated same-origin acceptance POST is
+an atomic compare-and-set and is idempotent under retries/concurrency, always returning the one
+stored timestamp. Creator, third-party, and cross-origin attempts are rejected; participant/creator
+metadata and acceptance are immutable after acceptance. Pending scoring is rejected by both the
+application precheck and D1 trigger. Opponents are always read-only, while creators see waiting
+controls until acceptance. Pending invitation discovery returns only the authenticated opponent's 20
+newest invitations and shares the 120-per-15-minute search account/address gate.
 
 Every submitted event history is structurally checked and replayed through the server-safe snooker
 state machine. Replay enforces contiguous sequence and timestamp order, the legal actor and ball,
@@ -174,9 +191,10 @@ bounded, and simultaneous exhaustion reports the later expiry. The 30-request le
 the same atomic mechanism. Personalized statistics and search responses always use
 `Cache-Control: no-store`.
 
-Statistics include only authoritative `tracked_games` rows whose status is `completed` and whose
-queryable result columns are internally consistent. Active frames, anonymous/legacy KV links, and
-unverified pre-cutover documents do not count. Career totals include completed frames against every
+Statistics include only authoritative `tracked_games` rows whose status is `completed`, whose
+opponent consent timestamp is present, and whose queryable result columns are internally consistent.
+Active frames, pending/unaccepted completions (including historical rows left pending by migration
+`0008`), anonymous/legacy KV links, and unverified pre-cutover documents do not count. Career totals include completed frames against every
 registered opponent; head-to-head totals include the same metrics for only the selected pair,
 regardless of which participant slot each player occupied or who created the frame.
 
@@ -194,7 +212,14 @@ integer games/wins rather than a floating-point ratio so clients can format the 
 user objects contain only ID and username.
 
 Production Vite builds do not emit public browser or server source maps; local development and test
-diagnostics remain enabled.
+diagnostics remain enabled. Every normal, authenticated, API, and fallback error response carries
+`nosniff`, strict-origin referrer policy, a restrictive browser permissions policy, and CSP. SvelteKit
+page CSP uses framework-generated nonces/hashes and permits only this origin plus Cloudflare
+Turnstile's challenge script/frame/connect origin; `frame-ancestors 'none'`, `base-uri 'self'`, and
+`form-action 'self'` are enforced. HSTS (`max-age=31536000; includeSubDomains`) is emitted only by
+production code serving HTTPS. The direct Pages hostname and all custom hostnames must remain
+HTTPS-only at the edge; configure Cloudflare **Always Use HTTPS** before relying on HSTS, and stage
+`includeSubDomains` only where every covered hostname supports HTTPS.
 
 D1 throttling is intentionally application-level: Cloudflare zone WAF rules for the custom
 domain do not necessarily cover the deployment's `*.pages.dev` hostname or preview
