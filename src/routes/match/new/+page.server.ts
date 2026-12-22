@@ -15,6 +15,9 @@ async function previousOpponent(db: D1Database, gameId: string, userId: string) 
     : { type: 'user' as const, username: opponent.name, guestName: '' };
 }
 
+// A server rendered form can be filled in before its scripts load, which then resets the choices
+export const ssr = false;
+
 export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.user) redirect(303, '/login');
 
