@@ -88,7 +88,7 @@ describe('logIn', () => {
     await logIn(db, 'nobody', 'maximum-break');
 
     expect(deriveBits).toHaveBeenCalledOnce();
-    expect(deriveBits.mock.calls[0][0]).toMatchObject({ name: 'PBKDF2', iterations: 100_000 });
+    expect(deriveBits.mock.calls[0][0]).toMatchObject({ name: 'PBKDF2', iterations: 20_000 });
     deriveBits.mockRestore();
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DUMMY_HASH, hashPassword, verifyPassword } from './password';
 
 describe('password hashing', () => {
@@ -14,8 +14,18 @@ describe('password hashing', () => {
     const first = await hashPassword('correct horse');
     const second = await hashPassword('correct horse');
 
-    expect(first).toMatch(/^pbkdf2-sha256\$100000\$[^$]+\$[^$]+$/);
+    expect(first).toMatch(/^pbkdf2-sha256\$20000\$[^$]+\$[^$]+$/);
     expect(first).not.toBe(second);
+  });
+
+  it('verifies with the iteration count of the hash, not the current one', async () => {
+    const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits');
+    const older = (await hashPassword('correct horse')).replace('$20000$', '$1000$');
+
+    await verifyPassword('correct horse', older);
+
+    expect(deriveBits.mock.lastCall?.[0]).toMatchObject({ iterations: 1000 });
+    deriveBits.mockRestore();
   });
 
   it('rejects malformed hashes and the dummy hash', async () => {

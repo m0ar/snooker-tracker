@@ -2,8 +2,10 @@ import { fromBase64, toBase64 } from './encoding';
 
 // Stored as `pbkdf2-sha256$<iterations>$<salt>$<hash>`, with salt and hash in base64
 const ALGORITHM = 'pbkdf2-sha256';
-// The most Cloudflare Workers allows
-const ITERATIONS = 100_000;
+// Far below what is recommended for PBKDF2: signing in has to fit in the 10 ms of CPU per request of
+// Cloudflare's free tier, which 100 000 iterations would use up. Raise it on a paid plan; hashes
+// record their own count, so old ones keep working.
+const ITERATIONS = 20_000;
 const SALT_BYTES = 16;
 const HASH_BYTES = 32;
 
