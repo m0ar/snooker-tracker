@@ -627,6 +627,7 @@ beforeAll(async () => {
     '../../../../migrations/0006_atomic_security_guards.sql',
     '../../../../migrations/0007_required_creation_keys.sql',
     '../../../../migrations/0008_opponent_consent_and_hygiene.sql',
+    '../../../../migrations/0009_trim_existing_sessions.sql',
   ]) {
     await applyMigration(database, migration);
   }
@@ -1166,6 +1167,98 @@ describe('authentication endpoints on real D1', () => {
       .prepare('SELECT COUNT(*) AS count FROM sessions')
       .first<{ count: number }>();
     expect(sessions?.count).toBe(0);
+  });
+
+  it('upgrades through 0009 by deterministically trimming existing sessions and preserving the current token', async () => {
+    const migrationMiniflare = createTestMiniflare('session-retention-migration-tests');
+    const migrationDatabase = new MiniflareD1(migrationMiniflare);
+    try {
+      for (const migration of [
+        '../../../../migrations/0001_auth.sql',
+        '../../../../migrations/0002_auth_rate_limits.sql',
+        '../../../../migrations/0003_tracked_games.sql',
+        '../../../../migrations/0004_completed_game_results.sql',
+        '../../../../migrations/0005_creation_security.sql',
+        '../../../../migrations/0006_atomic_security_guards.sql',
+        '../../../../migrations/0007_required_creation_keys.sql',
+      ]) {
+        await applyMigration(migrationDatabase, migration);
+      }
+      await migrationDatabase
+        .prepare(
+          `INSERT INTO users (
+             id, username, normalized_username, password_hash, password_salt,
+             password_iterations, password_algorithm, created_at, updated_at
+           ) VALUES ('upgrade-user', 'UpgradeUser', 'upgradeuser', ?, ?, ?, ?, 1, 1)`,
+        )
+        .bind(
+          passwordRecord.passwordHash,
+          passwordRecord.passwordSalt,
+          passwordRecord.passwordIterations,
+          passwordRecord.passwordAlgorithm,
+        )
+        .run();
+
+      const createdAt = [100, 100, 200, 200, 200, 300, 300, 400, 400, 400, 400, 500, 500];
+      const tokenHashes = createdAt.map((_, index) => index.toString(16).padStart(64, '0'));
+      for (const [index, tokenHash] of tokenHashes.entries()) {
+        await migrationDatabase
+          .prepare(
+            `INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+             VALUES (?, 'upgrade-user', ?, ?)`,
+          )
+          .bind(tokenHash, createdAt[index], createdAt[index] + 10_000)
+          .run();
+      }
+
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0008_opponent_consent_and_hygiene.sql',
+      );
+      expect(
+        await migrationDatabase.prepare('SELECT COUNT(*) AS count FROM sessions').first(),
+      ).toEqual({ count: 13 });
+
+      await applyMigration(
+        migrationDatabase,
+        '../../../../migrations/0009_trim_existing_sessions.sql',
+      );
+      const retained = await migrationDatabase
+        .prepare(
+          `SELECT token_hash, created_at, expires_at FROM sessions
+           WHERE user_id = 'upgrade-user'
+           ORDER BY created_at DESC, token_hash DESC`,
+        )
+        .all<{ token_hash: string; created_at: number; expires_at: number }>();
+      expect(retained.results).toEqual(
+        [12, 11, 10, 9, 8, 7, 6, 5, 4, 3].map((index) => ({
+          token_hash: tokenHashes[index],
+          created_at: createdAt[index],
+          expires_at: createdAt[index] + 10_000,
+        })),
+      );
+
+      const currentTokenHash = 'f'.repeat(64);
+      await migrationDatabase
+        .prepare(
+          `INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+           VALUES (?, 'upgrade-user', 50, 20000)`,
+        )
+        .bind(currentTokenHash)
+        .run();
+      const afterCurrentInsert = await migrationDatabase
+        .prepare(
+          `SELECT token_hash FROM sessions WHERE user_id = 'upgrade-user'
+           ORDER BY created_at DESC, token_hash DESC`,
+        )
+        .all<{ token_hash: string }>();
+      expect(afterCurrentInsert.results.map(({ token_hash }) => token_hash)).toEqual([
+        ...[12, 11, 10, 9, 8, 7, 6, 5, 4].map((index) => tokenHashes[index]),
+        currentTokenHash,
+      ]);
+    } finally {
+      await migrationMiniflare.dispose();
+    }
   });
 
   it('caps sessions at ten while preserving the new current session and newest ordering', async () => {

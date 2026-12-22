@@ -57,10 +57,13 @@ verification without clearing the account throttle first. Cloudflare Siteverify 
 short-lived token's single-use property, so concurrent or replayed verification cannot permit
 another password attempt. Siteverify responses must also be bound to the exact `login` action;
 missing or different actions fail closed. Only a successful password verification clears the
-account counter. Apply all migrations through `0008_opponent_consent_and_hygiene.sql` before
+account counter. Apply all nine migrations through `0009_trim_existing_sessions.sql` before
 deploying these handlers. Successful register/login batches perform globally bounded cleanup of at
 most 100 expired sessions and retain at most 10 sessions per user. Login rotates a presented token,
-then deterministically retains the new current session and newest remaining sessions.
+then deterministically retains the new current session and newest remaining sessions. Migration
+`0009` trims pre-existing users above that cap to the newest 10 by `created_at DESC, token_hash DESC`
+and preserves the same future-insert trigger behavior; expiration cleanup remains separate and
+bounded.
 
 Production requires a managed Turnstile widget and both Pages environment bindings:
 
